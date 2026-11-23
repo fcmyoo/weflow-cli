@@ -18,6 +18,25 @@ purpose** - a hand-written "latest is X" is exactly the claim that goes stale he
 
 All notable user-facing changes are recorded here. This project follows [Semantic Versioning](https://semver.org/).
 
+## 1.21.16
+
+- **语义检索改用硅基流动免费档 `BAAI/bge-m3`**（此前是阿里云百炼 `text-embedding-v4`）：
+  免费、1024 维、接口格式一致，**不需要 API 余额**。配置项 `embeddingProvider`
+  （`siliconflow` / `dashscope`，环境变量 `WEFLOW_EMBEDDING_PROVIDER` 可覆盖）。
+  > **换 provider 必须重建索引**——两家的向量空间不同，混用会让检索静默错乱。
+  > `weflow-cli search-index --full` 重建。
+
+- **免费档限流护栏**（官方免费档限制：**RPM 2,000 / TPM 500,000 / 上下文 8K**）：
+  - 按 **token 预算**切批，不再固定 32 条——8K 是**单条**上限而请求失败是**整批**失败，
+    一条超长文本原本会拖着同批 31 条一起失败；
+  - 超长条目在**客户端裁剪**到 7,372 token（bge-m3 不接受服务端的 `truncate` 参数）；
+  - 加**滑动窗口限速**，按服务端回报的真实 token 记账。
+
+- **重建不再被偶发错误打断**：实测 6,603 条全库重建 **零 429 / 零 400 / 零 502**、
+  零全零向量，用时 159 秒；限速器在正常负载下**不会介入**（它是护栏，不是节流阀）。
+
+> 验证过的微信：Windows 4.1.15.56；Linux 4.1.13.26。
+
 ## 1.21.15
 
 - **助手会在本机留一份对话流水（只追加，保留 7 天）**：`~/.weflow-cli/assistant_transcript/YYYY-MM-DD.jsonl`，目录 0700 / 文件 0600。

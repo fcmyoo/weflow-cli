@@ -126,6 +126,12 @@ export class AssistantMemory {
         .map((f: any) => ({
           content: String(f.content),
           ts: Number(f.ts) || 0,
+          // kind / verified / evidence 是 L3 事实的固有字段：extractFactsIfNeeded 写 rule/lesson，
+          // reconcileFacts 写核验结果。加载时若不读回来，下一次 save() 会把它们静默抹掉——
+          // 于是「以后该怎么做」的规则退化成普通 profile，核过的事实又变回未核验。
+          ...(f.kind === 'rule' || f.kind === 'lesson' || f.kind === 'profile' ? { kind: f.kind } : {}),
+          ...(f.verified === true || f.verified === false ? { verified: f.verified } : {}),
+          ...(typeof f.evidence === 'string' && f.evidence ? { evidence: f.evidence } : {}),
           ...(Number.isFinite(Number(f.sourceTurn)) ? { sourceTurn: Number(f.sourceTurn) } : {}),
           ...(typeof f.sourceQuote === 'string' && f.sourceQuote ? { sourceQuote: f.sourceQuote } : {}),
           ...(Number.isFinite(Number(f.usedAt)) ? { usedAt: Number(f.usedAt) } : {}),

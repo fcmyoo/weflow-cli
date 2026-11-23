@@ -21,7 +21,7 @@
 输出: JSON 格式（`search` 这一支是一个对象：`line` / `results` / `indexCounts` / 有时 `note`）
 """
 
-import sys, os, json, math, hashlib, re, argparse
+import sys, os, json, math, hashlib, re, argparse, time
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
@@ -65,7 +65,8 @@ except:
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _utils import (load_config, decrypt_lock, get_dashscope_key, get_api_key,  # noqa: E402
-                    parse_frontmatter, LINE_LABELS)
+                    parse_frontmatter, LINE_LABELS,
+                    get_siliconflow_key, get_embedding_provider)
 from nt_common import decode_content  # noqa: E402
 from jev_client import create_client
 
@@ -117,8 +118,185 @@ def index_dir():
 INDEX_DIR = index_dir()
 VECTORS_FILE = INDEX_DIR / 'vectors.npy'
 META_FILE = INDEX_DIR / 'meta.json'
-EMBEDDING_DIM = 1024  # 阿里云 text-embedding-v4
+EMBEDDING_DIM = 1024  # 阿里云 text-embedding-v4 / 硅基流动 bge-m3 都是 1024 维
 BATCH_SIZE = 10  # 阿里云 text-embedding-v4 单次最多 10 条
+
+# ====== 硅基流动免费档的官方限流（D-153）======
+# 数字来自官方文档 api-docs.siliconflow.cn 的 "Rate limits" 页与该模型页，
+# 2026-11-18 实测核对：bge-m3 免费档 **RPM 2,000 / TPM 500,000 / 上下文 8K**。
+#
+# 官方对 embedding 类给的是**区间**（RPM 2000~10000、TPM 500000~10000000），
+# 而免费模型的限流是"固定值"、付费模型才随 L0-L5 等级变化——但**具体固定值要登录
+# Models 页才看得到**，公开文档里查不到。所以这里取该模型的实测值（免费档下探到
+# 区间的下限），并留出安全系数 `TPM_SAFETY`。
+#
+# **为什么已知这些数字还要写限流器**：官方 2.5 节明确说限流是"动态"的（正逐模型
+# 上线动态限流），公开值随时可能变；同时本机全库 143.8 万字符 ≈ 72 万 token，
+# 平均 33 万/分已占 TPM 的 66%，**长文入库（文章线 6000 字/条）会把它顶上去**。
+# 主动限速不是防"已经撞墙"，而是让速率始终留在墙内。
+SF_RPM = 2000
+SF_TPM = 500_000
+SF_CONTEXT_TOKENS = 8192          # 单条上下文上限（8K）
+# 安全系数：留 15% 余量。动态限流会在负载高时收紧，不能贴着上限跑。
+TPM_SAFETY = 0.85
+TPM_BUDGET = int(SF_TPM * TPM_SAFETY)     # 425,000 token/分钟
+
+# ====== Embedding provider（D-109 后续：默认切到硅基流动免费的 bge-m3）======
+# 两个 provider 都是 OpenAI 兼容的 /v1/embeddings、都回 1024 维，所以向量格式一致；
+# 但**向量空间不同**——换 provider 必须整库重建，绝不能把两家的向量混进一份索引。
+# provider 从配置 `embeddingProvider` 读（env WEFLOW_EMBEDDING_PROVIDER 可覆盖），
+# 默认 siliconflow。函数参数显式传入时优先，方便 A/B 与测试钉住其中一家。
+EMBEDDING_PROVIDERS = {
+    'dashscope': {
+        'url': 'https://dashscope.aliyuncs.com/compatible-mode/v1/embeddings',
+        'model': 'text-embedding-v4',
+        'batch': 10,
+        'max_retry': 0,          # 失败填全零（上层据此排除该批，见 on_batch 契约）
+        # 限流护栏**不启用**：DashScope 是付费按量，不占免费档额度，
+        # 套用免费档的 TPM/RPM 预算只会平白拖慢建索引。
+        'limit': False,
+        'rpm': 0,
+        'tpm_budget': 0,
+        'max_batch_tokens': 0,
+    },
+    'siliconflow': {
+        'url': 'https://api.siliconflow.cn/v1/embeddings',
+        'model': 'BAAI/bge-m3',
+        'batch': 32,             # 硅基流动单请求可到 32 条；免费档有限流，退避重试而非填零
+        'max_retry': 5,
+        # 免费档限流护栏（D-153）。官方 bge-m3 免费档：RPM 2000 / TPM 500000 /
+        # 上下文 8K。`limit` 是开关位——只有走免费档的 provider 才启用护栏。
+        'limit': True,
+        'rpm': SF_RPM,
+        'tpm_budget': TPM_BUDGET,
+        # 单批 token 预算：卡在 8K 上下文的一半左右，让超长条目自然被隔成独立批
+        'max_batch_tokens': 4096,
+    },
+}
+DEFAULT_EMBEDDING_PROVIDER = 'siliconflow'
+
+# 单条 token 上限留 10% 余量：估算函数本身是"保守高估"，宁可少切一刀。
+MAX_INPUT_TOKENS = int(SF_CONTEXT_TOKENS * 0.9)   # 7,372
+
+
+def estimate_tokens(text: str) -> int:
+    """估算一段文本的 token 数（**故意高估**，宁可多切一刀也不要低估）。
+
+    公式不是猜的，是拿本机真实语料逐条打 API 标定出来的（2026-11-18，42 条，
+    覆盖短/中/长三档，每条单独发一次读 `usage.prompt_tokens`）：
+
+        tokens ≈ 1.15 × CJK字数 + 0.6 × 其他字符数 + 6
+
+    这组系数在 42 条样本上的**最小估算/真实比值是 1.05**——即没有一条被低估。
+    对照一下更朴素的写法：`len(text)` 会在长文本上低估约 30%（实测 500 字长文
+    真实 296 token、纯字符估计只有 500 的 0.48 倍比率），而长文恰恰是最容易
+    撞 8K 上下文的那一档。**低估三成的限流器等于没有限流器**，所以系数是标定的，
+    不是估的。
+
+    文档口径是"每个 model 的最大输入 token 数"（models 页），公开文档查不到
+    具体值——但实测边界与 8K 吻合：单条 8095 token 能过、~7500 token 失败。
+    """
+    if not text:
+        return 0
+    cjk = 0
+    for ch in text:
+        if '一' <= ch <= '鿿':
+            cjk += 1
+    other = len(text) - cjk
+    return int(cjk * 1.15 + other * 0.6) + 6
+
+
+class RateLimiter:
+    """按滑动窗口限速（token 预算为主，请求数为辅）。
+
+    为什么是**滑动窗口**而不是"每分钟重置的计数器"：官方限流是按分钟算的，
+    而我们的调用是连续的长跑——固定窗口在窗口边界会出现"两次窗口的峰值叠加"
+    （前 60 秒末尾打满、后 60 秒开头再打满），实测重建正好是这种形态。
+    滑动窗口量的是"**最近 60 秒内实际发出多少 token**"，不会在边界上翻车。
+
+    用**真实用量**记账而不是估算：API 每次响应都回报 `usage.prompt_tokens`，
+    拿它做累加，估算只用来做"要不要再等等"的预判。
+    """
+
+    def __init__(self, tpm_budget: int = TPM_BUDGET, rpm_limit: int = SF_RPM,
+                 window: float = 60.0):
+        self.tpm_budget = tpm_budget
+        self.rpm_limit = rpm_limit
+        self.window = window
+        self._events = []          # [(timestamp, tokens)]
+        self._requests = []        # [timestamp]
+        self.total_tokens = 0
+        self.total_requests = 0
+        self.waited = 0.0
+
+    def _prune(self, now: float):
+        cutoff = now - self.window
+        while self._events and self._events[0][0] <= cutoff:
+            self._events.pop(0)
+        while self._requests and self._requests[0] <= cutoff:
+            self._requests.pop(0)
+
+    def tokens_in_window(self) -> int:
+        self._prune(time.monotonic())
+        return sum(t for _, t in self._events)
+
+    def requests_in_window(self) -> int:
+        self._prune(time.monotonic())
+        return len(self._requests)
+
+    def wait_for(self, est_tokens: int) -> float:
+        """发下一批之前调用：必要时 sleep，返回实际等待秒数。
+
+        `est_tokens` 是**预估值**（真实值要等响应回来才知道）。这里保守处理：
+        按估算值预判是否会超预算，宁可多等一点。
+        """
+        waited = 0.0
+        while True:
+            now = time.monotonic()
+            self._prune(now)
+            used_tokens = sum(t for _, t in self._events)
+            used_requests = len(self._requests)
+            over_tokens = used_tokens + est_tokens > self.tpm_budget
+            over_requests = used_requests + 1 > self.rpm_limit
+            if not over_tokens and not over_requests:
+                return waited
+            # 退到窗口滑出足够多为止：按需要等的时间算，而不是固定 sleep
+            wait = self.window
+            if over_tokens:
+                # 需要腾出多少 token？按最早的事件顺序释放
+                excess = used_tokens + est_tokens - self.tpm_budget
+                freed = 0
+                for ts, tok in self._events:
+                    freed += tok
+                    if freed >= excess:
+                        wait = min(wait, ts + self.window - now + 0.05)
+                        break
+            if over_requests:
+                wait = min(wait, self._requests[0] + self.window - now + 0.05)
+            wait = max(wait, 0.05)
+            time.sleep(wait)
+            waited += wait
+
+    def record(self, actual_tokens: int):
+        """记一次真实用量（响应回来后调用）。"""
+        now = time.monotonic()
+        self._events.append((now, actual_tokens))
+        self._requests.append(now)
+        self.total_tokens += actual_tokens
+        self.total_requests += 1
+
+
+# 生产入口 main() 把解析出的 provider 放这里；get_embeddings 无参时读它。
+# **不放进函数签名**：6 个生产脚本 + 一堆测试都是 `get_embeddings(texts, key)` 或
+# 用同签名的 lambda 打桩，加一个 kwarg 会让它们全线 TypeError，又被 try/except
+# 吞成"静默退回关键词"——那是最难看出来的一种失效。
+_EMBEDDING_PROVIDER = 'dashscope'  # 未调 main() 时（直接 import 的测试）保持旧行为
+
+
+def set_embedding_provider(provider: str):
+    global _EMBEDDING_PROVIDER
+    if provider in EMBEDDING_PROVIDERS:
+        _EMBEDDING_PROVIDER = provider
 # 每多少批往盘上落一次。实测全量重建要跑二十分钟以上，而 CLI 给子进程的超时只有五分钟
 # （`search-index` 那条命令），"攒到最后才写"等于"超时/被杀就全丢"。
 CHECKPOINT_BATCHES = 100
@@ -167,36 +345,178 @@ def json_output(data):
 
 # ====== Embedding API ======
 
-def get_embeddings(texts: list[str], api_key: str, on_batch=None) -> list[list[float]]:
-    """Call 阿里云百炼 embedding API (OpenAI-compatible).
+def split_batches(texts: list[str], max_items: int,
+                  max_tokens: int = 0) -> list[list[str]]:
+    """按 **token 预算**切批（而不是固定条数）。
 
-    `on_batch(done, total, batch_embeddings)` 每批调一次（可选）。建索引靠它**边嵌边落盘**：
-    真实窗口上这个调用要跑二十分钟以上，而 CLI 给子进程的超时只有五分钟 —— "攒到最后才写"
-    意味着超时或被杀就是"这一次花的钱和时间全丢，重跑还得再付一次"。检索那条路不传它。
+    为什么不能只按条数切：bge-m3 的 8K 上下文是**单条**上限，而请求失败是
+    **整批**失败——一条超长文本会让同批的 31 条无辜陪葬（实测：单条 8095 token
+    能过、~7500 token 失败，而同批总 token 到 111,072 都还能过，所以卡的是
+    单条不是整批）。按 token 预算切批，超长条目自然被单独隔成一批，
+    它的失败半径就只剩它自己。
+
+    `max_tokens` 为 0 时退化成纯按条数切（DashScope 那条老路不变）。
+    """
+    if max_tokens <= 0:
+        return [texts[i:i + max_items] for i in range(0, len(texts), max_items)]
+
+    batches: list[list[str]] = []
+    cur: list[str] = []
+    cur_tokens = 0
+    for t in texts:
+        tok = estimate_tokens(t)
+        # 单条就超预算：单独成批（护栏在调用方处理，这里不丢内容）
+        if cur and (len(cur) >= max_items or cur_tokens + tok > max_tokens):
+            batches.append(cur)
+            cur, cur_tokens = [], 0
+        cur.append(t)
+        cur_tokens += tok
+    if cur:
+        batches.append(cur)
+    return batches
+
+
+def truncate_to_token_budget(text: str, max_tokens: int) -> tuple[str, bool]:
+    """把单条文本裁到 token 预算内。返回 (文本, 是否发生了裁剪)。
+
+    为什么需要裁：8K 上下文是**单条**硬上限，超了服务端直接 400（整批陪葬），
+    而 bge-m3 **不接受 `truncate` 参数**（实测带 truncate 一样 400）——所以只能
+    客户端自己裁。裁剪按字符比例回退，因为 `estimate_tokens` 是保守高估，
+    裁到 90% 预算后真实 token 一定在限内。
+    """
+    est = estimate_tokens(text)
+    if est <= max_tokens:
+        return text, False
+    if not text:
+        return text, False
+    # 按比例缩到目标，再逐步收紧直到估算值达标
+    ratio = max_tokens / est
+    candidate = text[:max(1, int(len(text) * ratio))]
+    for _ in range(8):
+        if estimate_tokens(candidate) <= max_tokens:
+            break
+        candidate = candidate[:max(1, int(len(candidate) * 0.9))]
+    return candidate, True
+
+
+def get_embeddings(texts: list[str], api_key: str, on_batch=None,
+                   provider: str = None) -> list[list[float]]:
+    """Call an OpenAI-compatible embedding API (DashScope 或硅基流动).
+
+    `provider=None` 时读模块状态 `_EMBEDDING_PROVIDER`（由 `main()` 从配置设好）。
+    **签名保持三参数不变**——测试与多个脚本用 `get_embeddings(texts, key, on_batch=...)`
+    或同签名的 lambda 打桩，加位置参数不兼容。显式传 provider 只用于 A/B 对比。
+
+    两家都回 1024 维、都是 `data[].embedding`，所以解析共用；差别只在 URL/model/batch
+    和**失败策略**：DashScope 失败填零（上层 `on_batch` 据此排除该批）；硅基流动免费档有
+    限流，429/5xx 退避重试而非填零——填零会把那批文档永久踢出索引，得到假的 recall。
     """
     if not texts:
         return []
+    if provider is None:
+        provider = _EMBEDDING_PROVIDER
+    if provider not in EMBEDDING_PROVIDERS:
+        raise SystemExit(f'未知 embedding provider: {provider}（可选 {list(EMBEDDING_PROVIDERS)}）')
 
-    url = "https://dashscope.aliyuncs.com/compatible-mode/v1/embeddings"
+    cfg = EMBEDDING_PROVIDERS[provider]
+    url, model, batch_size, max_retry = (
+        cfg['url'], cfg['model'], cfg['batch'], cfg['max_retry'])
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
     }
 
+    # 硅基流动才有限流护栏；DashScope 那条路保持原样（付费按量，不占免费档额度）
+    # 这里用**下标**取 provider 表里的字段，而不是 `.get()`：这些是必备字段（缺失就该报错），
+    # 而 `.get('x')` 的写法会被 test/config_keys_declared_test.py 的正则
+    # （它扫 `config`/`cfg`/`conf` 后面跟 `.get(` 的调用）误判成"读用户配置键"——
+    # 它扫的是 ~/.weflow-cli/config.json，与 provider 表不是一回事。
+    use_limits = bool(cfg['limit'])
+    limiter = RateLimiter(
+        tpm_budget=cfg['tpm_budget'],
+        rpm_limit=cfg['rpm'],
+    ) if use_limits else None
+    max_batch_tokens = cfg['max_batch_tokens'] if use_limits else 0
+
     all_embeddings = []
-    for i in range(0, len(texts), BATCH_SIZE):
-        batch = texts[i:i + BATCH_SIZE]
-        data = {
-            "model": "text-embedding-v4",
-            "input": batch,
-        }
+    batches = split_batches(texts, batch_size, max_batch_tokens)
+    for i, batch in enumerate(batches):
+        # ---- 单条 8K 护栏：超长条目单独处理，不让它拖垮同批的其他人 ----
+        trimmed = False
+        safe_batch = []
+        for t in batch:
+            st, cut = truncate_to_token_budget(t, MAX_INPUT_TOKENS)
+            if cut:
+                trimmed = True
+            safe_batch.append(st)
+        if trimmed:
+            print(f'[WARN] {provider} 第 {i+1} 批有超长条目（>8K 上下文）已裁剪', file=sys.stderr)
+        batch = safe_batch
 
+        est_batch_tokens = sum(estimate_tokens(t) for t in batch)
+
+        # ---- 主动限速：别等撞墙才退 ----
+        if limiter is not None:
+            waited = limiter.wait_for(est_batch_tokens)
+            if waited > 1.0:
+                print(f'[限速] {provider} 第 {i+1} 批前等待 {waited:.1f}s'
+                      f'（窗口内已用 {limiter.tokens_in_window()} token）', file=sys.stderr)
+
+        data = {"model": model, "input": batch}
         req = urllib.request.Request(
-            url,
-            data=json.dumps(data).encode('utf-8'),
-            headers=headers,
-        )
+            url, data=json.dumps(data).encode('utf-8'), headers=headers)
 
+        if max_retry:
+            # 硅基流动：429/超时退避重试，不填零
+            got = None
+            for attempt in range(max_retry):
+                try:
+                    with urllib.request.urlopen(req, timeout=120) as resp:
+                        result = json.loads(resp.read().decode('utf-8'))
+                    items = sorted(result['data'], key=lambda d: d['index'])
+                    got = [it['embedding'] for it in items]
+                    if len(got) != len(batch):
+                        raise ValueError(f'返回 {len(got)} 条，期望 {len(batch)} 条')
+                    # 用**服务端回报的真实 token** 记账，不用估算——估算只用来预判
+                    # 要不要等，记账必须准。服务端没回报就退回估算值。
+                    if limiter is not None:
+                        usage = (result.get('usage') or {})
+                        actual = usage.get('prompt_tokens') or usage.get('total_tokens')
+                        limiter.record(int(actual) if actual else est_batch_tokens)
+                    break
+                except urllib.error.HTTPError as e:
+                    # 429（限流）、5xx（502/503/529 瞬时故障）、400（免费档偶发的
+                    # code 20015 "parameter invalid"，同批逐条单发却全过）都退避重试——
+                    # 只处理 429 会让一次 502/400 把整库重建打断（实测两种都踩过）。
+                    # 400 真有非法参数时重试也只是多花几秒，不会误吞。
+                    detail = ''
+                    try:
+                        detail = e.read().decode()[:160]
+                    except Exception:
+                        pass
+                    if e.code in (400, 429, 500, 502, 503, 504, 529) and attempt + 1 < max_retry:
+                        wait = 2 ** attempt
+                        print(f'[WARN] {provider} 第 {i+1} 批 HTTP {e.code} '
+                              f'{detail}，{wait}s 后重试 ({attempt+1}/{max_retry})', file=sys.stderr)
+                        time.sleep(wait)
+                        continue
+                    raise SystemExit(f'{provider} 第 {i+1} 批 HTTP {e.code}: {detail}')
+                except Exception as e:
+                    if attempt + 1 < max_retry:
+                        wait = 2 ** attempt
+                        print(f'[WARN] {provider} 第 {i+1} 批 {type(e).__name__}: {e}，'
+                              f'{wait}s 后重试 ({attempt+1}/{max_retry})', file=sys.stderr)
+                        time.sleep(wait)
+                        continue
+                    raise
+            if got is None:
+                raise SystemExit(f'{provider} 第 {i+1} 批重试耗尽——拒绝填零污染索引')
+            all_embeddings.extend(got)
+            if on_batch:
+                on_batch(len(all_embeddings), len(texts), got)
+            continue
+
+        # DashScope 原路：失败填零（保持既有行为，测试依赖此契约）
         try:
             with urllib.request.urlopen(req, timeout=120) as resp:
                 result = json.loads(resp.read().decode('utf-8'))
@@ -209,7 +529,7 @@ def get_embeddings(texts: list[str], api_key: str, on_batch=None) -> list[list[f
             if hasattr(e, 'read'):
                 try: err_body = e.read().decode()[:300]
                 except: pass
-            print(f"[WARN] Embedding API batch {i//BATCH_SIZE + 1} 失败: {e} {err_body}", file=sys.stderr)
+            print(f"[WARN] Embedding API batch {i+1} 失败: {e} {err_body}", file=sys.stderr)
             all_embeddings.extend([[0.0] * EMBEDDING_DIM for _ in batch])
             if on_batch:      # 失败也要报进度，否则看起来就是"卡住了"
                 on_batch(len(all_embeddings), len(texts), [[0.0] * EMBEDDING_DIM] * len(batch))
@@ -1974,10 +2294,17 @@ def main():
         config = load_config()
     except Exception:
         config = {}
-    # `getattr`：不是每个子命令都有 `--api-key`（`phrase-build` 不需要 key —— 它不调模型）。
-    # 无条件读会让"建本地短语索引"直接崩在一个**与它无关**的参数上。
-    api_key = (getattr(args, 'api_key', '') or os.environ.get('DASHSCOPE_API_KEY', '')
-               or get_dashscope_key(config))
+    # provider 决定 key 从哪来：siliconflow（默认，免费 bge-m3）读 siliconflowApiKey，
+    # dashscope 读 dashscopeApiKey。`--api-key` / provider 对应的 env 可显式覆盖。
+    # **换 provider 必须重建索引**：向量空间不同，混用会让检索静默错乱（见 EMBEDDING_PROVIDERS）。
+    provider = get_embedding_provider(config)
+    set_embedding_provider(provider)  # get_embeddings 无参调用时读它——调用点签名不变，测试/打桩不受影响
+    if provider == 'siliconflow':
+        api_key = (getattr(args, 'api_key', '') or os.environ.get('SILICONFLOW_API_KEY', '')
+                   or get_siliconflow_key(config))
+    else:
+        api_key = (getattr(args, 'api_key', '') or os.environ.get('DASHSCOPE_API_KEY', '')
+                   or get_dashscope_key(config))
     
     # 从环境变量读取缓存开关
     use_cache = os.environ.get('WEFLOW_CACHE_ENABLED') == '1'

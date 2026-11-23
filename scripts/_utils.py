@@ -1095,6 +1095,44 @@ def get_dashscope_key(config=None) -> str:
         return ''
 
 
+def get_siliconflow_key(config=None) -> str:
+    """读取硅基流动（SiliconFlow）的 embedding key，自动解密 lock: 前缀。
+
+    形状同 `get_dashscope_key`：这个键进了 `ENCRYPTED_KEYS`，磁盘上是密文，别直接
+    config.get；同时也认环境变量 `SILICONFLOW_API_KEY`（方便临时对比、不落盘）。
+    解密失败回空串而不是抛——跨机器拷配置时它该表现为"没配"，不是崩。
+    """
+    env = (os.environ.get('SILICONFLOW_API_KEY') or '').strip()
+    if env:
+        return env
+    if config is None:
+        try:
+            config = load_config()
+        except Exception as exc:
+            warn_once('load_config', '读不到配置文件 %s（%s: %s）—— 本次当作空配置'
+                      % (CONFIG_PATH, type(exc).__name__, exc))
+            return ''
+    try:
+        return decrypt_lock(config.get('siliconflowApiKey', ''))
+    except Exception as exc:
+        warn_once('siliconflowApiKey', '配置项 siliconflowApiKey 解不开（%s: %s）—— 当作"没配"'
+                  % (type(exc).__name__, exc))
+        return ''
+
+
+def get_embedding_provider(config=None) -> str:
+    """决定语义检索用哪家 embedding：siliconflow（默认，免费 bge-m3）或 dashscope。
+
+    优先级：env `WEFLOW_EMBEDDING_PROVIDER` > 配置 `embeddingProvider` > 默认值。
+    未知值一律回默认值而不是崩——provider 拼错时最坏是"用了默认那家"，不是检索全挂。
+    注意：换 provider = 换向量空间，必须重建索引；只改这个开关而不重建，检索会静默错乱。
+    """
+    raw = (os.environ.get('WEFLOW_EMBEDDING_PROVIDER') or '').strip().lower()
+    if not raw and config is not None:
+        raw = str(config.get('embeddingProvider') or '').strip().lower()
+    return raw if raw in ('dashscope', 'siliconflow') else 'siliconflow'
+
+
 def get_minimax_key(config=None) -> str:
     """读取 MiniMax 开放平台的 key（语音转写用），自动解密 lock: 前缀。
 

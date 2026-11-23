@@ -1393,8 +1393,14 @@ export function producedContent(text: string): boolean {
  * **只写"缺了就跑不了"的前置条件**，不写"暂时没数据"——没数据时工具自己会说该运行什么
  * （`先运行 weflow-cli wiki compile`），那是有用的回答。
  */
-export const TOOL_REQUIREMENTS: Record<string, { key: string; why: string }> = {
-  search_semantic: { key: 'dashscopeApiKey', why: '语义检索需要 dashscopeApiKey' },
+export const TOOL_REQUIREMENTS: Record<string, { key: string; why: string; anyKey?: string[] }> = {
+  // 语义检索用的是配置的 embedding provider：默认硅基流动（bge-m3），可回退阿里云。
+  // 两家有其一即可跑；不写成单个 key，否则切 provider 后工具会被误藏起来。
+  search_semantic: {
+    key: 'siliconflowApiKey',
+    anyKey: ['siliconflowApiKey', 'dashscopeApiKey'],
+    why: '语义检索需要 embedding key（siliconflowApiKey 或 dashscopeApiKey）',
+  },
   get_weread: { key: 'wereadApiKey', why: '微信读书需要 wereadApiKey' },
   draft_reply: {
     key: 'deepseekApiKey',
@@ -1416,6 +1422,9 @@ export const TOOL_REQUIREMENTS: Record<string, { key: string; why: string }> = {
 export function unavailableToolReason(name: string, config: (key: any) => any = configService.get.bind(configService)): string | null {
   const need = TOOL_REQUIREMENTS[name]
   if (!need) return null
+  if (need.anyKey) {
+    return need.anyKey.some((k) => String(config(k) || '').trim()) ? null : need.why
+  }
   return String(config(need.key) || '').trim() ? null : need.why
 }
 

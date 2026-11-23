@@ -27,6 +27,7 @@ sys.path.insert(0, str(SCRIPTS))
 ENCRYPTED_KEYS = {
     'decryptKey', 'decryptKey3x', 'ntKey', 'contactKey', 'wechatOcToken',
     'wereadApiKey', 'deepseekApiKey', 'typesafeApiKey', 'dashscopeApiKey',
+    'siliconflowApiKey',
     'minimaxApiKey', 'snsKey',
     'favKey', 'favPassphrase', 'openrouterApiKey',
 }

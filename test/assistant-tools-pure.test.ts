@@ -155,12 +155,14 @@ test('被藏掉的能力要能说出来 —— 否则模型只会说"我没有�
   // 空配置下三个都要说出来（`draft_reply` 只要求 DeepSeek，但空配置下它同样跑不了）
   // 比排序后的结果：这份清单进的是提示词，顺序无关紧要，测试不该依赖字典的声明顺序
   assert.deepEqual(unavailableCapabilities(empty).sort(),
-    ['微信读书需要 wereadApiKey', '语义检索需要 dashscopeApiKey',
+    ['微信读书需要 wereadApiKey',
+     '语义检索需要 embedding key（siliconflowApiKey 或 dashscopeApiKey）',
      '起草回复需要 deepseekApiKey（生成那一步）'].sort())
   // 配上一个就少一条，而且说的还是人话（带配置项名，模型能照着告诉用户怎么配）
   const onlyWeread = (key: string) => (key === 'wereadApiKey' ? 'k' : '')
   assert.deepEqual(unavailableCapabilities(onlyWeread).sort(),
-    ['语义检索需要 dashscopeApiKey', '起草回复需要 deepseekApiKey（生成那一步）'].sort())
+    ['语义检索需要 embedding key（siliconflowApiKey 或 dashscopeApiKey）',
+     '起草回复需要 deepseekApiKey（生成那一步）'].sort())
   assert.deepEqual(unavailableCapabilities(() => 'k'), [], '都配齐了就没得说')
 })
 
