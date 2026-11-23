@@ -14,6 +14,21 @@ import { resolvePackageRoot } from '../utils/packageRoot.js'
 const wcdbCore = new WcdbCore()
 const sqlcipherCore = new SqlcipherCore()
 
+/**
+ * 按 limit 截断会话列表。
+ *
+ * **为什么截断只能发生在这里**：NT 后端的 `getSessions` 没有 limit 参数——它要跨所有
+ * 分片聚合出每个会话的最新消息才能排序（`scripts/nt_decrypt.py` 按 `sortTimestamp`
+ * 降序），SQL 层的 LIMIT 会切在"分片内"而不是"全局最近"，切出来的不是同一批会话。
+ * 所以截断必须发生在聚合之后。
+ *
+ * `limit <= 0` 或非有限数表示**不限制**。上游列表已按最近优先排好，取前 N 个即可。
+ */
+export function limitSessionList(sessions: ChatSession[], limit: number): ChatSession[] {
+  if (!Number.isFinite(limit) || limit <= 0) return sessions
+  return sessions.slice(0, limit)
+}
+
 export class ChatService {
   private connected = false
   private activeVersion: DataVersion | null = null
@@ -184,6 +199,11 @@ export class ChatService {
    *
    * 只新增方法，不改 `listSessions` 的签名——那有十几个调用点，改签名会把失败处理
    * 强行摊到每个调用方，而它们大多并不需要。
+   *
+   * **limit 在这里才生效**：NT 后端的 `getSessions` 没有 limit 参数——它要跨所有分片
+   * 聚合出每个会话的最新消息才能排序（`scripts/nt_decrypt.py` 按 `sortTimestamp` 降序），
+   * SQL 层的 LIMIT 会切在"分片内"而不是"全局最近"，切出来的不是同一批会话。
+   * 所以截断只能发生在聚合之后，也就是这里。
    */
   async listSessionsDetailed(keyword?: string, limit = 50): Promise<{
     sessions: ChatSession[]
@@ -195,14 +215,14 @@ export class ChatService {
     if (this.ntCore) {
       const result = await this.ntCore.getSessions(keyword)
       if (!result.success) return { sessions: [], failure: classifyReadError(result.error) }
-      return { sessions: result.sessions ?? [] }
+      return { sessions: limitSessionList(result.sessions ?? [], limit) }
     }
     const core = this.activeVersion === '4.x'
       ? (this.useRawSqlite4x ? sqlcipherCore : wcdbCore)
       : sqlcipherCore
     const result = await core.getSessions()
     if (!result.success) return { sessions: [], failure: classifyReadError(result.error) }
-    return { sessions: result.sessions ?? [] }
+    return { sessions: limitSessionList(result.sessions ?? [], limit) }
   }
 
   async listSessions(keyword?: string, limit = 50): Promise<ChatSession[]> {
