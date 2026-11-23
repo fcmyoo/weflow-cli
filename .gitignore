@@ -38,6 +38,8 @@ scripts/regen_wsl_keys.mjs
 !CLAUDE.md
 !AGENTS.md
 !OPERATIONS.md
+!skills/
+!skills/**/*.md
 !docs/PROJECT_STATE.md
 !docs/NT_DATABASES.md
 !docs/SNS_GUIDE.md
