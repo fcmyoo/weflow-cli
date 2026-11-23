@@ -572,3 +572,30 @@ test('抽取对账：把"没查到"写成事实的，一律丢掉', async () => 
   assert.equal(added, 2, '四条里该只留下两条')
 })
 
+
+test('addFact without explicit source derives provenance from the working window', () => {
+  // save_memory 存的都是"用户刚说过、明确要求记住的"（过敏、用药这类安全关键事实常走这条），
+  // 它不能比模型抽取的那条少溯源——否则对账时永远核不到它。
+  const memory = new AssistantMemory()
+  const user = newUser()
+  memory.addTurn(user, 'user', '请记住：我对花生严重过敏，点菜一定要避开花生。')
+  memory.addTurn(user, 'assistant', '记住了。')
+
+  assert.equal(memory.addFact(user, '用户对花生严重过敏'), true)
+  const f = memory.facts(user)[0]
+  assert.equal(f.sourceTurn, 1, '当前是第 1 个用户轮')
+  assert.ok(f.sourceQuote?.includes('花生'), '溯源取的是刚说的那句原话')
+  assert.ok((f.sourceQuote ?? '').length <= 40, '与 extractFactsIfNeeded 同口径截断')
+})
+
+test('addFact with explicit source does not overwrite it', () => {
+  // 显式传入的溯源优先（extractFactsIfNeeded 那条路有自己的批次语义），
+  // 自动兜底只在 source 缺省时触发——两条写入路径不能互相污染。
+  const memory = new AssistantMemory()
+  const user = newUser()
+  memory.addTurn(user, 'user', '这句是窗口里的最新消息')
+  memory.addFact(user, '事实甲', { sourceTurn: 6, sourceQuote: '六轮之前的那句' })
+  const f = memory.facts(user)[0]
+  assert.equal(f.sourceTurn, 6)
+  assert.equal(f.sourceQuote, '六轮之前的那句')
+})

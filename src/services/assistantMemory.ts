@@ -72,7 +72,12 @@ export interface Fact {
   kind?: FactKind
   /** 是否被原始对话复核过。缺省 false：**没核过的不等于错的，但也不该被当成结论** */
   verified?: boolean
-  /** 复核依据（轮次号 / 原话片段）。`verified` 为真时才有意义 */
+  /**
+   * 复核依据，由 `reconcileFacts` 写入：`transcript:YYYY-MM-DD`（在那天流水里找到了原话）
+   * 或 `not-in-transcript`（没找到——**不是删除**，可能是流水已过 7 天保留期）。
+   * 只记出处不记原话本身：原话在 `sourceQuote` 里已经有了，这里再抄一份会让两个字段
+   * 各自漂移、对不上。`verified` 为真时才有意义。
+   */
   evidence?: string
   /** 从第几个用户轮抽出来的；与 `sourceQuote` 一起，为"这条记忆对不对"留核对依据 */
   sourceTurn?: number
@@ -461,11 +466,27 @@ export class AssistantMemory {
     return hits
   }
 
-  /** L3 写入 (save_memory 工具用, 立即生效) */
+  /**
+   * L3 写入 (save_memory 工具用, 立即生效)。
+   *
+   * 不传 source 时**从工作窗口自取溯源**：最近一条用户消息截断作 `sourceQuote`，
+   * 当前轮号作 `sourceTurn`。`save_memory` 存的都是"用户刚说过、明确要求记住的"——
+   * 恰恰是安全关键事实常走的路径（过敏、用药），不能让它比对模型抽取的那条**少**溯源。
+   */
   addFact(userId: string, content: string, source?: { sourceTurn?: number; sourceQuote?: string }): boolean {
     this.dirtyUsers.add(userId)
     const s = this.state(userId)
-    const added = this.rememberFact(s, content, source)
+    let src = source
+    if (!src || (src.sourceQuote === undefined && src.sourceTurn === undefined)) {
+      const lastUser = [...s.working].reverse().find(t => t.role === 'user')
+      if (lastUser) {
+        src = {
+          sourceTurn: s.turnCount,
+          sourceQuote: lastUser.content.replace(/\s+/g, ' ').slice(0, 40),
+        }
+      }
+    }
+    const added = this.rememberFact(s, content, src)
     if (added && s.facts.length > FACTS_MAX) s.facts = s.facts.slice(-FACTS_MAX)
     this.save()
     return added
