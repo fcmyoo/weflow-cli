@@ -29,7 +29,7 @@ ENCRYPTED_KEYS = {
     'wereadApiKey', 'deepseekApiKey', 'typesafeApiKey', 'dashscopeApiKey',
     'siliconflowApiKey',
     'minimaxApiKey', 'snsKey',
-    'favKey', 'favPassphrase', 'openrouterApiKey',
+    'favKey', 'favPassphrase', 'openrouterApiKey', 'aiApiKey', 'dbKeyMap',
 }
 # 允许直接读的文件：解密助手就住在这里。
 SANCTIONED = {'_utils.py'}

@@ -30,9 +30,14 @@ import { join } from 'node:path'
 import test from 'node:test'
 
 function runVaultSearch(args: string[]) {
+  // 这些用例真起一个子进程跑 CLI（要加载 tsx + 扫库），单跑约 15 秒。
+  // **不给 timeout 的话，全量 `npm test` 并行时会撞上 node:test 的 120 秒上限**，
+  // 报出来的却是"stdout 不是 JSON"——看起来像 CLI 坏了，实际只是没跑完
+  // （2026-11-20 实测：单跑 5/5 过，全量里这两条各花 121 秒后判失败）。
+  // 显式给 timeout 之后，超时会变成 `signal=SIGTERM`，指向真正的原因。
   return spawnSync(process.execPath, [
     '--import', 'tsx', join(process.cwd(), 'bin', 'weflow-cli.ts'), 'vault', 'search', ...args,
-  ], { cwd: process.cwd(), encoding: 'utf8' })
+  ], { cwd: process.cwd(), encoding: 'utf8', timeout: 180_000, maxBuffer: 64 * 1024 * 1024 })
 }
 
 function isSingleJson(text: string): boolean {
@@ -44,8 +49,15 @@ function isSingleJson(text: string): boolean {
   }
 }
 
-test('vault search --json 被接受，且 stdout 是一整份 JSON', () => {
+// node:test 默认每条 120 秒；这条要起子进程跑 CLI（tsx 加载 + 扫库），
+// 单跑约 25 秒、三条合计 76 秒，全量并发下会顶到那个上限。显式抬到 240 秒。
+test('vault search --json 被接受，且 stdout 是一整份 JSON', { timeout: 240_000 }, () => {
   const r = runVaultSearch(['x', '--json'])
+  // 先分清"没跑完"与"输出变了"：超时（signal=SIGTERM）会让 stdout 为空，
+  // 而下面那条断言会把它报成"输出不是 JSON"——诊断又指向错误方向。
+  assert.equal(r.signal, null,
+    `子进程被信号结束了（signal=${r.signal}）；多半是并发下没跑完，`
+    + `stderr=${JSON.stringify((r.stderr || '').slice(0, 200))}`)
   assert.ok(isSingleJson(r.stdout),
     `--json 必须给出可解析的一整份 JSON；实际 stdout=${JSON.stringify(r.stdout.slice(0, 200))}`
     + `（若这里是 "unknown option"，说明这条通道又断了）`)
@@ -54,7 +66,9 @@ test('vault search --json 被接受，且 stdout 是一整份 JSON', () => {
   assert.ok(Array.isArray(body.results), 'JSON 里应有 results 数组')
 })
 
-test('vault search 默认是人类可读，不是 JSON', () => {
+// node:test 默认每条 120 秒；这条要起子进程跑 CLI（tsx 加载 + 扫库），
+// 单跑约 25 秒、三条合计 76 秒，全量并发下会顶到那个上限。显式抬到 240 秒。
+test('vault search 默认是人类可读，不是 JSON', { timeout: 240_000 }, () => {
   const r = runVaultSearch(['x'])
   // 先分清"没跑起来"与"跑起来但输出变了"。2026-10-12 实测过前者：机器休眠打断那次跑，子进程什么都没回，
   // 而下一条断言把空 stdout 报成了"脚本的默认输出被改了" —— 诊断指向了错误的方向（单独重跑即通过）。
@@ -67,7 +81,9 @@ test('vault search 默认是人类可读，不是 JSON', () => {
   assert.match(r.stdout, /找到/, '脚本人类模式那句"找到 N 条"不见了（脚本的默认输出被改了？）')
 })
 
-test('vault search 的校验分支认 --json：JSON 模式下 stdout 仍是一整份 JSON', () => {
+// node:test 默认每条 120 秒；这条要起子进程跑 CLI（tsx 加载 + 扫库），
+// 单跑约 25 秒、三条合计 76 秒，全量并发下会顶到那个上限。显式抬到 240 秒。
+test('vault search 的校验分支认 --json：JSON 模式下 stdout 仍是一整份 JSON', { timeout: 240_000 }, () => {
   const r = runVaultSearch(['x', '--json', '--type', 'bogus'])
   assert.equal(r.status, 1, '不合法的 --type 应当退出 1')
   assert.ok(isSingleJson(r.stdout),

@@ -18,7 +18,7 @@ purpose** - a hand-written "latest is X" is exactly the claim that goes stale he
 
 All notable user-facing changes are recorded here. This project follows [Semantic Versioning](https://semver.org/).
 
-## 1.21.16
+## Unreleased（fork 本地，未发布）
 
 - **语义检索改用硅基流动免费档 `BAAI/bge-m3`**（此前是阿里云百炼 `text-embedding-v4`）：
   免费、1024 维、接口格式一致，**不需要 API 余额**。配置项 `embeddingProvider`
@@ -36,6 +36,29 @@ All notable user-facing changes are recorded here. This project follows [Semanti
   零全零向量，用时 159 秒；限速器在正常负载下**不会介入**（它是护栏，不是节流阀）。
 
 > 验证过的微信：Windows 4.1.15.56；Linux 4.1.13.26。
+
+## 1.21.17
+
+- **读取失败不再显示成「没有消息」**。此前 `sessions` / `messages` 在读库失败时返回
+  `success: true` + 空结果，用户看到的是「没有会话 / 未找到消息」，很容易以为是数据丢了。
+  现在会说明真实原因并给出下一步——例如密钥与库不匹配时建议重新获取密钥，
+  找不到表时建议核对数据目录，库被占用时建议等同步结束。JSON 输出带 `failure` 字段，
+  且**退出码非 0**，脚本可以据此判断。这条来自 issue #16 的建议。
+
+## 1.21.16
+
+- **修复：联系人姓名全都显示成 `wxid_xxx`**（1.21.5 引入）。读取联系人库的函数在迁移时接错了返回值，
+  取游标那一步失败又被静默吞掉，函数返回空表——所有联系人姓名退化为裸 wxid。
+  本机实测修复后读出 4,319 个联系人。这个 bug 不报错，只是结果悄悄变差，所以没有在测试里被发现；
+  现在有 4 条回归测试覆盖它，其中带裸 SQL 正对照，避免"空库也返回空表"造成的假通过。
+- **文档：新增「重装 / 升级微信客户端（Windows）」一节**，含四类实测踩坑：`NSIS Error: Error writing
+  temporary file`（`%TEMP%` 不可写，需改用户级环境变量）、`无法打开要写入的文件 install.7z`
+  （选中止不要选忽略）、绕开安装器直接用 7-Zip 解包、以及**版本号怎么看**——
+  `WeChatWin_4.2.0.exe` 的文件属性（`4.2.0.1000`）与包内 `Weixin.exe`（`4.2.0.52`）并不一致，
+  判断装到了哪个版本要看后者；`4.2.0` 之后那段是整数构建号，不是小数。
+- 文档同时记录了实测基准：**4.2.0.52 下读取正常**（30 个会话），遇到"升级后读不出来"应先查
+  密钥是否失效、磁盘是否写满、数据目录是否换了，而不是归因到版本。
+- 「摘要可换供应商」（`aiApiKey`）与 `call_deepseek` 未走 `aiBaseUrl` 的修复一并进入本版。
 
 ## 1.21.15
 

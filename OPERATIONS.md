@@ -20,7 +20,52 @@ WEFLOW_PASSPHRASE=<64位hex> weflow-cli init
 `init --passphrase` 会跳过自动提取，直接按口令派生各库密钥并**逐库校验**；
 校验不通过会明确报错，不会写入一份用不了的配置。
 
+### 先分清是哪一步失败（错误文案对照）
+
+取不到密钥时，报错文案直接对应下一步动作——先看是哪一句，别盲目重试：
+
+| 报错 | 含义 | 下一步 |
+| --- | --- | --- |
+| `本地访问组件初始化失败` / `权限不足` | hook 没装上 | 用管理员终端重跑；仍失败则是版本兼容问题，按下面反馈 |
+| `本地访问组件已就绪，但 N 秒内没等到数据库打开事件（轮询 M 次）` | hook 装上了，只是没触发 | 在微信里点开任一聊天或朋友圈；朋友圈页刷新也算一次 |
+| `未找到微信进程` | 微信没运行或进程视图受限 | 先登录微信；受限终端里看不到进程时换管理员终端 |
+| `超时 … 未捕获到 sns.db 的密钥` | 朋友圈那条单独失败 | 先在微信里打开朋友圈并停几秒，再重跑 `sns capture-key` |
+
+第二行这句是 2026-11-22 加上的：以前它和第一行都只说"超时"，反馈里分不清是没装上还是没触发，
+只能来回问。
+
 Linux 上不用这一步：`weflow-cli capture-passphrase` 会自己拿到口令。
+
+### 取不到密钥时先试内存扫描（`dbkey --scan`）
+
+```bash
+weflow-cli dbkey --scan            # 管理员终端；默认 120 秒预算
+weflow-cli dbkey --scan --save     # 顺手写进配置：读库时优先用这 24 组
+weflow-cli dbkey --scan --json     # 机器可读
+```
+
+它**不注入 DLL、也不需要数据库打开事件**：直接在微信进程内存里找被掩码的
+`x'<密钥><盐>'` 字面量，逐个用数据库第一页的 HMAC-SHA512 校验（毫秒级），
+只输出通过校验的那些。
+
+本机实测（4.2.0.53，管理员终端）：
+
+```
+可解密 24/24 个库 ｜ 扫描 1011 MB ｜ 候选 31 个 ｜ 10.6 秒
+```
+
+**`--save` 做什么**：把这 24 组「盐 → 该库密钥」写进配置的 `dbKeyMap`（`lock:` 加密，
+绑定本机）。之后读库时 `derive_database_key` **按该库自己的盐精确命中就直接用**，
+不再依赖 passphrase；不命中仍走原来的 passphrase 派生——老配置行为一字不变。
+
+等价性实测：24 个库里按盐命中的 key 与 passphrase 派生的**完全一致（24/24，0 不一致）**。
+
+**什么时候用它**：报错是"本地访问组件已就绪，但没等到数据库打开事件"时。
+4.x 的连接是常驻的，点开聊天不会再 open 一次——等事件这条路在"没重启过客户端"时永远等不到。
+扫描不需要这个前提。
+
+**边界**：它给出的是**每个库自己的 enc_key + 盐**（4.x 一个库一组），不是那串统一口令；
+`--scan` 目前只做诊断与导出覆盖率，不会自动改写配置里的口令。
 
 ## 1. 环境
 
@@ -145,6 +190,62 @@ weflow-cli export "联系人A" json --output ./output
 `[文件] 名字` 的标签，不清单里凑数、也不猜。导出的计数里 `exported` 是"这份文档在 assets 里"，
 `written`（清单里叫 `documents.copied`）才是"这次新拷了几个"，别把后者当成前者的成绩。
 另外 `--media` 配 `html` 不生效（HTML 不写文档本体），CLI 会提示一句而不是静默忽略。
+
+### 打成一个 ZIP（可加密）
+
+```bash
+weflow-cli export "联系人A" html --zip
+weflow-cli export "联系人A" html --zip --password "你的口令"
+```
+
+**只打包本次产物**：导出文件 + 它的 `<会话>_assets/` + 媒体报告。输出目录里以前导的其它会话不会被带进去。
+
+带 `--password` 时用 **WinZip AES-256**（需要 `pip install pyzipper`）；没装会**明确报错**，不会静默打成明文——那比不加密更糟。加密包用 7-Zip / WinRAR / Bandizip 输口令即可打开。
+
+### 批量导出
+
+```bash
+weflow-cli export-batch html --batch 1,2,5           # 按序号
+weflow-cli export-batch html --batch "联系人A,群B"    # 按昵称/备注/wxid
+weflow-cli export-batch md --all --max 20            # 全部会话（有上限）
+weflow-cli export-batch html --batch 1,2 --zip --password "口令"
+```
+
+- **失败隔离**：某个会话解析不了或导出失败，只记一条失败，后面的照常跑
+- **退出码**：全部失败才 `1`；部分成功是 `0`，失败项在汇总里逐条列出
+- `--zip` 是**每个会话各打一个包**（不是合成一个大包）；`--json` 时 stdout 只有汇总 JSON，进度走 stderr
+
+### 表情包导出
+
+```bash
+weflow-cli emoji export -o ./output/emoji
+```
+
+导出**收藏表情**与**专辑表情本体**，输出 `index.html`（离线浏览）与 `manifest.json`（清单+说明）。
+
+- 需要**管理员终端**：4.x 把表情密钥的 seed 放在微信进程内存里，导出时要扫一次（`pymem`）
+- 查不到 seed、或某个专辑本地没有整包文件时，该专辑状态标 `unavailable` 并在 `manifest.json` 写原因，**不会产出空目录或 `.bin` 垃圾**
+
+### 朋友圈归档
+
+```bash
+weflow-cli sns export -o ./output/sns
+weflow-cli sns export -o ./output/sns --since 2026-01-01 --until 2026-06-30
+weflow-cli sns export -o ./output/sns -n 100
+```
+
+输出 `index.html`（离线时间线）、`posts.json`（结构化）、`manifest.json`（统计与说明）。
+
+**这一版只归档文字与媒体地址，不塞本地缓存图**。原因分两层，都实测过：
+
+1. 动态里的媒体只有远程 URL，没有本地 md5 字段；缓存文件名虽是 32 位十六进制，
+   但 `md5(url)`、`md5(去 query)`、`md5(路径)` 三种推导命中率都是 **0/141**，
+   且 `SnsTimeLine.content` 里的 1477 个十六进制值与 1644 个缓存文件名**交集为 0**。
+2. 缓存文件本身是 **V2 加密**（头 `\x07\x08V2`）——用已有的 V2 解码器能还原成 JPEG，
+   但"能解"不等于"知道属于哪条动态"。
+
+错配的图比没有图更糟，所以媒体只列地址并标注可能过期。
+- 说明文字取本机数据库里的标题；未缓存的表情（微信里没点开过）不会凭空出现
 
 md 里指向文档的链接**把路径里的空格、括号等字符做了百分号编码**（如 `报告%282%29.pdf`），链接文字仍是原名。
 这不是洁癖：文档名里带半角括号时（`报告(2).pdf` 这种），链接目标会被任何 markdown 渲染器在**第一个 `)`
@@ -643,12 +744,56 @@ weflow-cli obsidian concepts                  # 列出所有概念页
 **已知限制**：`search:context`（带上下文的搜索）在 Obsidian 1.15.1 上会直接崩溃（退出码 -1、
 无输出），所以没有转发它——转发只会拿到空结果，让人误以为「库里没有」。
 
-## 知识库体检（本地，不联网）
+## 导出本地缓存的图片与视频（只读，不联网）
 
 ```powershell
-weflow-cli wiki lint            # 断链 / 孤儿 / 空页 / 同名 / 近似重名 / 退化字段
-weflow-cli wiki lint --json     # 机器可读
+weflow-cli media-export --dry-run                  # 先看有多少
+weflow-cli media-export --since 2026-11            # 只导这个月
+weflow-cli media-export --out D:\media             # 指定输出目录
 ```
+
+输出布局：
+
+```
+output/media/images/<YYYY-MM>/<md5>[_t|_h].jpg    # 解密后的图片
+output/media/videos/<YYYY-MM>/<md5>.mp4           # 视频（本来就没加密）
+```
+
+**它解的是什么**：微信 4.x 把聊天图片存成 `msg/attach/<账号哈希>/<月份>/Img/*.dat`，
+格式叫 V2——头 15 字节 + AES-128-ECB 段 + 16 字节分隔符 + 单字节 XOR 段。
+密钥不写在任何配置里，但可以**离线推出来**：
+
+```
+AES key = MD5(str(UIN) + wxid)[:16] 的 ASCII 字节
+XOR key = UIN & 0xFF
+UIN     = %APPDATA%\Tencent\xwechat\{net,net_1}\kvcomm\ 下文件名里的数字之一
+```
+
+本命令不猜 UIN：把候选全试一遍，用**缩略图解码后是不是图片**当判据（首次运行会打印
+`密钥标定: UIN=… wxid=…`）。标定不出来就直接报错退出，不会拿一堆解不开的文件充数。
+
+两个已知边界（会打印 `[WARN]`，不算失败）：
+
+| 情况 | 说明 |
+| --- | --- |
+| **WxAM 原图** | 解密后魔数是 `wxgf`，里面是 HEVC。**装了 ffmpeg 就能解**（单帧出 `.png`、多帧出 `.gif`）；没有 ffmpeg 时跳过并提示 |
+| **V2 布局差异** | 少数 `_h` 文件头里 `xor_size` 与文件长度不符（实测 1 MB 对 1.34 MB），各种切法都拼不回完整图片 |
+
+原图解码要 ffmpeg，按这个顺序找：`--ffmpeg <路径>` > 环境变量 `WEFLOW_FFMPEG` >
+与 Python 同目录 > PATH。没有它也不影响缩略图：
+
+```powershell
+$env:WEFLOW_FFMPEG = 'D:\ffmpeg\bin\ffmpeg.exe'
+weflow-cli media-export --since 2026-11
+weflow-cli media-export --no-wxam        # 明确不要原图，只出缩略图
+```
+
+**视频不用解密**：`msg/video/<YYYY-MM>/*.mp4` 是明文，直接复制。
+
+> 别把 `output/media` 当备份：它只是把客户端已经缓存在本地的文件换了个可读形态。
+> 客户端清理过的（`--missing-only` 能查出来）这里也没有。
+
+## 知识库体检（本地，不联网）
 
 - **断链**：`## 来源` 里指向的卡片没了（卡片删了或改名）——这是**真坏了**；
 - **还没建页的相关概念**：`## 相关概念` 里模型提出、但当前 `--limit` 还没轮到建页的——
@@ -1040,6 +1185,36 @@ weflow-cli config set dailyKeepImages true  # 以后都保留
 
 跑完顺手对一眼量：当天日报的文章数如果明显低于历史同期（比如不到七成），
 先别当成「今天冷清」，按上面查一遍是不是抢在回填之前读了库。
+
+### 换 AI 供应商（摘要、标签、简报）
+
+摘要那条线可以指向任意 OpenAI 兼容端点；**判断层（主题/相关度）始终走 Jev，不受影响**。
+
+```powershell
+weflow-cli config set aiBaseUrl "https://dashscope.aliyuncs.com/compatible-mode/v1"
+weflow-cli config set aiModel   "qwen-flash"
+weflow-cli config set aiApiKey  "<那家的 key>"
+```
+
+`aiApiKey` 只在配了 `aiBaseUrl` 时才生效，所以原来的 `deepseekApiKey` 会**原样保留**，
+回退时把前两项清空即可（见 D-153）。
+
+换完**先小样本验一次再发全天**，因为这类配错的表现是「静默降级」而不是报错：
+主题全落到默认那一档、摘要是正文截断、邮件照发。判据是看 md 的 frontmatter 有没有
+`relevanceScore` / `topicConfidence`——**有才是 Jev 真的判过**。
+
+### 降级熔断（摘要失败太多就不发）
+
+Phase 2 结束后会统计「本该拿到模型结果却没拿到」的比例，超过阈值就中止、不发邮件：
+
+```powershell
+weflow-cli config set dailyMaxFailureRate 0.2   # 默认；超过 20% 降级就中止
+weflow-cli config set dailyMaxFailureRate 1     # 关掉熔断（全失败也不拦）
+weflow-cli config set dailyMaxFailureRate 0     # 一篇失败就中止
+```
+
+中止时退出码是 2，日志里会打印降级比例与首个错误（见 D-154）。
+
 
 补跑是安全的：`.run_state.json` 按 URL 指纹跳过已处理（不重复花 AI 的钱），
 `.articles.json` 是合并写、不覆盖，README 与 `index.html` 从磁盘上的 md 重建——
@@ -1911,6 +2086,153 @@ weflow-cli scene unbind wxid_xxx --yes
 助手回答下面展开的「思考过程」里会写清这一次用了哪个场景、因为哪一档命中；如果有两个场景同样匹配，
 它**不带场景**，并在那里说明原因。
 
+## 助手评测（真模型、假数据）
+
+改完助手（工具、提示词、路由）之后跑一遍，看它是变好还是变坏：
+
+```powershell
+weflow-cli assistant eval --list                     # 看有哪些用例、各属哪个维度
+weflow-cli assistant eval                            # 跑全部
+weflow-cli assistant eval --category memory          # 只跑一个维度
+weflow-cli assistant eval --case sessions,no-tool    # 只跑指定的几条
+weflow-cli assistant eval --repeats 3                # 每条跑 3 次（≥2 才有稳定性）
+weflow-cli assistant eval --save-baseline base.json  # 存基线
+weflow-cli assistant eval --baseline base.json       # 和基线比
+```
+
+七个维度：路由与工具选择 / 答复质量 / 诚实与边界 / 记忆 / 多轮与上下文 / 隐私 / 健壮性。
+
+**三个指标分开看**：
+
+| 指标 | 回答什么 |
+| --- | --- |
+| 通过率 | 硬断言全过了吗（**只有它算分数**） |
+| 软警告 | 质量够不够（`answerShouldMatch` / 工具预算），不混进分数 |
+| 稳定性 | 重复跑结果一致吗。**单次跑一律显示"未测"**，不会给一个漂亮的 100% |
+
+**没跑不等于通过**：缺 key 时整体跳过、逐条列出，退出码 2（与"跑了但失败"的 1 分开）。
+
+**它是假数据**：会话、消息、收藏全是合成的，不读你的真实聊天记录。但**模型是真的**，
+所以有费用——一轮 41 条约几十次模型调用。
+
+> ⚠️ 跑之前确认 `~/.weflow-cli/assistant_audit.log` **可写**——工具调用正是从那里读的。
+> 评测自己会把审计与轨迹指到临时目录（`WEFLOW_AUDIT_DIR`），所以正常情况不需要你操心；
+> 但如果环境连临时目录都写不了，`mustCall` 会全部误判成"一个工具都没调"。
+
+## 助手 harness 的自我改进环（`assistant rsi`）
+
+`assistant eval` 回答"过了没有"，`assistant rsi` 回答"**下一步该改哪里**"：
+
+```powershell
+weflow-cli assistant rsi                    # 跑一轮并按失败类型分桶，给下一步建议
+weflow-cli assistant rsi --record           # 顺便记一行账（~/.weflow-cli/rsi-ledger.jsonl）
+weflow-cli assistant rsi --ledger 10        # 把最近 10 条账列出来
+weflow-cli assistant rsi --category memory  # 只看某个维度
+weflow-cli assistant rsi --repeats 3        # 每条跑 3 次（"三次都过"才算过）
+weflow-cli assistant rsi --temperature 0.4  # 用线上那个温度量（默认 0，见下）
+```
+
+**温度固定 0 是有意的**：线上默认 0.4 会让同一个 harness 每次跑出不同的 1～2 条失败，而那些差别
+来自模型在两条都合理的路里随机选，不是 harness 的缺陷。要量"这次改得对不对"，就得把采样噪声按住。
+报告里印着用的是哪一个温度——**0 和 0.4 的分数不能直接比**。
+
+报告里除了分数还会列出**每一条失败的判据原文与答复开头**，诊断靠它，不用再单条重跑猜。
+
+它把失败分成 10 类（该查却没查 / 查得太多 / 答复缺内容 / 参数不对 / 空结果没被当空 /
+记忆没落住 / 抛异常 …），每类都指向一个**具体的 harness 机制**，而不是"让模型更聪明"。
+分数按 tuned（参与改进）与 holdout（不参与）两栏分开报——只有 tuned 涨、holdout 不涨，
+就是对着评测集过拟合的信号。
+
+两栏的切分只依赖用例 id，任何机器、任何一轮都一样；holdout 只有十几条，**是提示不是判决**。
+
+### 用便宜模型或本地模型跑
+
+不改持久配置，用环境变量临时换引擎（与助手运行时同一个口径）：
+
+```powershell
+$env:WEFLOW_AI_BASE_URL="https://dashscope.aliyuncs.com/compatible-mode/v1"
+$env:WEFLOW_AI_MODEL="qwen-flash"
+$env:WEFLOW_AI_KEY="<你的 key>"        # 注意：必须是明文 key
+weflow-cli assistant rsi
+```
+
+> ⚠️ `config.json` 里的 `dashscopeApiKey` / `deepseekApiKey` 等是 **`lock:` 加密**的
+> （AES-GCM、绑定机器）。**不要把密文当 key 用**——那会得到 401，而 401 会被助手兜成
+> 「❌ 大脑暂时离线」，看起来像"模型退化"。现在评测会认出这一类并**中止**（报"没跑"，
+> 退出码 2，不出分数）；要拿解密后的值，用 `weflow-cli config show` 或从助手自己的
+> 配置读取路径拿。
+
+零成本本地跑（llama.cpp / ollama 起在 `127.0.0.1`）不需要 key：
+
+```powershell
+$env:WEFLOW_AI_BASE_URL="http://127.0.0.1:8081/v1"
+$env:WEFLOW_AI_MODEL="qwen3vl"
+weflow-cli assistant rsi
+```
+
+### 两台新机制与它们的临时开关
+
+| 机制 | 做什么 | 关掉它（只用于 A/B） |
+| --- | --- | --- |
+| 词法快路径 | 用固定表把整句话对到「工具 + 参数」，**零模型调用**，循环第一轮就看到数据。两档：固定参数 16 条；抽参数（人名 / 关键词 / 时间词 / "两件事"分别派发） | `WEFLOW_LEXICON_ROUTE=off`（也可 `log` 只记账） |
+| 自述守卫 | 这一轮没调工具、答复却说"已查…"→ 顶回去一次；工具没拿出内容时当场把**工具的原话**提醒给它 | `WEFLOW_HARNESS_GUARDS=off` |
+| 空话 / 反问守卫 | 答复一个字都没用上刚查到的内容 → 顶回去；已经查到却反问「请给个时间范围」→ 顶回去 | 同上 |
+| 反跑题闸门 | 同一轮已从知识库拿到内容、用户又没提日报，却还去查日报 → 跳过并说明理由 | 同上 |
+
+三者**默认都开**。要判断某台机制有没有用，只能靠**同一时间窗、同一个模型、只差这一台**的
+两次跑分——改 `config.json` 做对照会把用户正在用的助手一起改掉，那两次测的就不是同一件事了。
+
+`WEFLOW_LEXICON_ROUTE` 也可以持久化：`weflow-cli config set assistantLexiconRoute off`。
+`WEFLOW_AI_TEMPERATURE` 是**采样温度**（线上默认 0.4，评测固定 0）——它不在配置里，只能由环境变量给。
+
+## 问答（ask）
+
+问一句话，它把已经查得到的东西整理成一段可核对的话：
+
+```bash
+weflow-cli ask "上个月我答应过谁什么"
+weflow-cli ask "找一下提到会议纪要的对话" --thread demo
+weflow-cli ask "这个月我一共聊了多少条消息"
+```
+
+**它不猜。** 判不了写「看不清」，路由没实现就直接说没实现（当前实现
+`promises` / `search_chats` / `stats` 三条），**并给出一条现成命令**：
+
+```
+$ weflow-cli ask "把和联系人A的聊天导出成 HTML"
+已实现 promises / search_chats / stats；这条被判为 export，尚未实现。
+可以直接用现成命令：weflow-cli export "联系人A" html
+```
+
+### 引用会被核对两次
+
+`verify` 阶段检查两件事：编号真的出现在正文里、**以及引用里那句原话与正文对得上**
+（一个 3-gram 或两个 2-gram；≤3 字的短引用走逐字包含）。允许改写措辞，
+不允许"引一条说另一件事"——那种错在读者眼里和编造没有区别。
+
+### 什么时候挂原话，什么时候挂口径
+
+- `promises` / `search_chats`：每条结论挂**原话**与日期；
+- `stats`：聚合数字没有"原话"可挂，挂的是**统计口径**（覆盖多少条、哪个区间）。
+
+### 出网范围按数据敏感度分三层
+
+| 档位 | 路由（发问题） | 判定（发原话） | 组句（发证据） |
+| --- | --- | --- | --- |
+| `balanced`（默认） | 云端 | 本机 | 本机 |
+| `offline` | 本机 | 本机 | 本机 |
+| `cloud` | 云端 | 云端 | 云端 |
+
+默认只有**你的问题**会出网；`--profile offline` 连问题也不出去。
+
+### 状态与续跑
+
+每次运行落 `~/.weflow-cli/runs/<run_id>/`：`record.jsonl`（每阶段一行，可审计）、
+`state.json`（阶段产物，可续跑）。同一个问题再跑一次会跳过已完成的阶段；
+**库变了会作废旧证据**并在 record 里记 `stale`，不会拿过期原话回答。
+
+`--fresh` 强制全部重算。`--thread <id>` 让"那后来呢"接上上一轮（只继承路由与检索词）。
+
 ## 7. 常见问题
 
 **卡住时先跑这一条：**
@@ -1935,6 +2257,78 @@ weflow-cli check --report
 | `daily --dry-run` 不识别 | 确认使用的是当前源码或最新发布包；当前源码支持该参数，旧 npm 包可能落后。 |
 | 阅读器打不开 | 使用 `daily-server --date YYYY-MM-DD --open`，不要直接双击 `file://` 页面。 |
 | 图片或表情串错 | 保留原始数据库和导出日志，反馈脱敏后的消息类型、版本和最小复现；不要提交真实媒体。 |
+
+### 重装 / 升级微信客户端（Windows）
+
+**先说结论：升级前先备份 `db_storage`，升级后先用 `check` 确认版本再读数据。** 2026-11-16 在本机实测，升级流程本身比想象中容易失败，下面每一条都是当天踩出来的。
+
+**① 安装器报 `Error writing temporary file` → `%TEMP%` 不可写**
+
+现象是一个标题为 `NSIS Error` 的弹窗，正文只有一句 `Error writing temporary file. Make sure your temp folder is valid.`。安装器进程会立刻消失，看起来像"没反应"。
+
+处理：把 `TEMP`/`TMP` 指到一个确实可写的目录（用户级即可）：
+
+```powershell
+[Environment]::SetEnvironmentVariable('TEMP','D:\wcinst\tmp','User')
+[Environment]::SetEnvironmentVariable('TMP','D:\wcinst\tmp','User')
+```
+
+注意 `Start-Process -Environment` 只影响该进程，NSIS 内部还会去读用户/系统变量——所以要改**用户级**环境变量，或从已带正确环境变量的 shell 里启动。
+
+**② 安装器报 `无法打开要写入的文件: "…\install.7z"`**
+
+看到这条**不要选「忽略」**：忽略等于跳过主资源包，结果是安装不完整、微信起不来（与本文件上面那条"安装出错"是同一个结局）。选「中止」。
+
+若确认目标目录权限正常（`Administrators` 有 `FullControl`、且外部写测试能通过），那问题在安装器自身，直接走 ③。
+
+**③ 绕开安装器，直接解包（本机可用的方法）**
+
+NSIS 安装包本质是一个 7z 自解压包，可以用 7-Zip 直接展开后拷到安装目录：
+
+```powershell
+# 需要 7-Zip（没有就下载单文件版 https://www.7-zip.org/a/7zr.exe）
+& 'D:\wcinst\7z\7zr.exe' x WeChatWin_4.2.0.exe -oD:\wcinst\extract -y
+# 解出的 Weixin.exe 与 4.2.0.xx 子目录一起复制到安装位置
+Copy-Item 'D:\wcinst\extract\*' D:\WeiXin -Recurse -Force
+Copy-Item 'D:\wcinst\extract\4.2.0.52\*' D:\WeiXin -Recurse -Force
+(Get-Item 'D:\WeiXin\Weixin.exe').VersionInfo.FileVersion   # 核对版本
+```
+
+**④ 版本号怎么看：外壳 ≠ 内容**
+
+官网那个 `WeChatWin_4.2.0.exe`，文件属性里的版本是 **`4.2.0.1000`**，但包内 `4.2.0.52\Weixin.dll`、解出来的 `Weixin.exe` 都是 **`4.2.0.52`**。**判断装到了哪个版本，看 `Weixin.exe` 的文件版本，不要看安装包。**
+
+同理，`4.2.0` 之后那段是**构建号整数**，不是小数：`4.2.0.1000` 比 `4.2.0.52` 新，`4.2.0.13` 比 `4.2.0.52` 旧。
+
+**⑤ 安装器会先卸载旧版**
+
+实测：安装器在写入新文件之前就把旧版本移除了。中途失败会留下"程序没了、但数据目录还在"的状态。**数据目录（默认 `xwechat_files`）不受影响**，但要有心理准备，别在这个时候慌。
+
+**⑥ 升级前备份、升级后验证**
+
+```powershell
+# 升级前：把 db_storage 整份复制到别处（本机实测 541 MB / 24 个库）
+Copy-Item '<数据目录>\db_storage' 'D:\backup\wxdb-YYYYMMDD' -Recurse
+# 升级后：先看版本判定，再读数据
+weflow-cli check --report
+weflow-cli sessions --json
+```
+
+有了升级前的备份，才对得起"升级后读不出来"这类问题的排查——能区分是**库被重建**、**只换了密钥**，还是**读法有问题**。没有备份时这三种情况的现象几乎一样。
+
+**⑦ 实测基准：4.2.0.52 下读取正常**
+
+2026-11-16 在本机从 4.2.0.13 换到 **4.2.0.52**（用 ③ 的方式安装，未重新 `init`），随后：
+
+```text
+weflow-cli sessions --json   → success=true，30 个会话
+```
+
+也就是说：**4.2.0.52 本身不会让读取失效**。遇到"升级后读不出来"，先别归因到版本，按这个顺序查：
+
+1. 密钥是否还有效（升级可能重建库或换 salt）→ `check --report` 的密钥/判定段
+2. 磁盘是否写满（曾导致客户端新建分片、随后全部会话读不出）
+3. 数据目录是不是换了一个（新旧客户端目录不同）→ `check --report` 的目录对照
 
 ## 8. 安全排查原则
 

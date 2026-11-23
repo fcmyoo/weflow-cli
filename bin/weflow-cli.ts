@@ -32,6 +32,26 @@ import { whitelistService, MAX_TEXT_LENGTH } from '../src/services/whitelistServ
 import { authorizeOutbound, parseOutboundPolicy, performOutbound } from '../src/services/outboundSend.js'
 import { applyDerivedNtKeys, enableFavorites, detectFavDbPath } from '../src/services/initKeyService.js'
 import type { ChatSession } from '../src/types.js'
+
+/**
+ * 解出这一轮该用哪个 AI key。
+ *
+ * **必须只有这一处。** 2026-11-15 换到千问时踩过：`daily` 与另一条路径各自写了一份
+ * `get('deepseekApiKey')`，只改了一处，于是 `daily` 把 DeepSeek 的 key 发去了
+ * 通义端点——373 篇摘要全部 HTTP 401，而失败被主循环的兜底吞掉，产物看起来
+ * "有摘要、但主题全变成默认值"。这种错法不报错，只能靠人肉对比两天的 md 才发现。
+ *
+ * 顺序：显式参数 > 环境变量 > （配了 aiBaseUrl 时）aiApiKey > deepseekApiKey。
+ * 配了 aiBaseUrl 却没配 aiApiKey 时仍退回 deepseekApiKey——那是"换端点不换 key"
+ * 的老用法，不能因为新增字段就把它弄坏。
+ */
+function resolveAiKey(explicit?: string): string {
+  const picked = explicit || process.env.DEEPSEEK_API_KEY
+    || (configService.get('aiBaseUrl') ? configService.get('aiApiKey') : '')
+    || configService.get('deepseekApiKey') || ''
+  return picked
+}
+
 import { disabledIds, describeSkill, readSkillBody, scanSkills, skillRoots, skillState } from '../src/services/assistantSkills.js'
 import { assistantScenes, validateSceneId, type Scene } from '../src/services/assistantScenes.js'
 import {
@@ -1538,10 +1558,11 @@ const configurableKeys = [
   'judgeProvider', 'openrouterApiKey', 'openrouterJudgeModel', 'judgeLocalUrl', 'judgeEndpoint',
   'wereadApiKey',
   'assistantPrivacy', 'assistantWhitelist', 'assistantGroupWhitelist',
-  'assistantGroupRequireMention', 'assistantFastRoute', 'assistantPanelUser', 'quickReplyContacts',
+  'assistantGroupRequireMention', 'assistantFastRoute', 'assistantLexiconRoute', 'assistantPanelUser', 'quickReplyContacts',
   'skillDirs', 'skillDisabled',
   'dailySources', 'dailySourceCategories',
-  'dailyExcludeTopics', 'dailyAiEnabled', 'dailyKeepImages', 'dailyMailTo',
+  'dailyExcludeTopics', 'dailyAiEnabled', 'dailyKeepImages', 'dailyMaxFailureRate', 'dailyMailTo',
+  'aiApiKey',
   'wechatMediaDownload',
   'emoticonSeed',
 ] as const
@@ -1609,7 +1630,7 @@ configCmd
         },
         ai: {
           engine: configService.get('aiEngine') || 'deepseek',
-          configured: ['ollama', 'lmstudio'].includes(String(configService.get('aiEngine') || 'deepseek')) || !!configService.get('deepseekApiKey'),
+          configured: ['ollama', 'lmstudio'].includes(String(configService.get('aiEngine') || 'deepseek')) || !!resolveAiKey(),
           dailyEnabled: configService.get('dailyAiEnabled') !== 'false',
         },
         daily: {
@@ -1792,9 +1813,34 @@ program
       process.exit(1)
     }
 
-    const sessions = await chatService.listSessions(opts.keyword, limit)
+    // 用 `listSessionsDetailed` 而不是 `listSessions`：后者失败时返回 []，调用方分不清
+    // 「读取没成功」和「确实没有会话」。issue #16 的现场就是踩在这上面——报错只在
+    // 日志深处（SQLITE_NOTADB 26），用户看到的是"空"。
+    const detailed = await chatService.listSessionsDetailed(opts.keyword, limit)
+    const sessions = detailed.sessions
     if (sessions.length === 0) {
-      if (opts.json) { console.log(JSON.stringify({ success: true, sessions: [] })); return }
+      if (opts.json) {
+        // 失败时不再谎报 success:true —— 这正是 issue #16 建议的那条。
+        console.log(JSON.stringify(detailed.failure
+          ? { success: false, code: 'READ_FAILED', failure: detailed.failure, sessions: [] }
+          : { success: true, sessions: [] }, null, 2))
+        // JSON 模式也要有非 0 退出码：脚本用 `success` 判断是它的事，
+        // 但 shell 层面 `if weflow-cli sessions --json` 同样应当能看出失败。
+        if (detailed.failure) process.exit(1)
+        return
+      }
+      if (detailed.failure) {
+        // 有确切失败原因时，直接说清楚，而不是让用户去猜"是不是没会话"。
+        console.error(chalk.red(`
+✗ ${detailed.failure.message}
+`))
+        console.error(chalk.yellow(`  下一步：${detailed.failure.next}
+`))
+        if (detailed.failure.detail) console.error(chalk.gray(`  原始错误：${detailed.failure.detail}
+`))
+        process.exit(1)
+        return
+      }
       console.log(chalk.gray('未找到会话'))
       // "0 条"有两种完全不同的原因：真的没有会话，和**初始化/密钥坏了读不出来**。
       // 后者以前只显示这一句，用户就去猜"是不是我微信坏了 / 版本太新"（issue #3/#9/#10 的老路：
@@ -1852,11 +1898,25 @@ program
 
     const talker = await resolveTalker(talkerInput, opts.json, opts.nonInteractive || opts.json)
 
-    const messages = start !== undefined || end !== undefined
-      ? (await chatService.getMessagesInRange(talker, limit + offset, start, end)).slice(offset, offset + limit)
-      : await chatService.getMessages(talker, limit, offset)
+    const detailed = start !== undefined || end !== undefined
+      ? { messages: (await chatService.getMessagesInRange(talker, limit + offset, start, end)).slice(offset, offset + limit) }
+      : await chatService.getMessagesDetailed(talker, limit, offset)
+    const messages = detailed.messages
 
     if (messages.length === 0) {
+      // 读失败优先于"没有消息"：这两件事以前都显示"未找到消息"，而前者需要用户去做别的事。
+      if (detailed.failure) {
+        if (opts.json) {
+          console.log(JSON.stringify(
+            { success: false, code: 'READ_FAILED', talker, failure: detailed.failure, messages: [] }, null, 2))
+        } else {
+          console.error(chalk.red(`\n✗ ${detailed.failure.message}\n`))
+          console.error(chalk.yellow(`  下一步：${detailed.failure.next}\n`))
+          if (detailed.failure.detail) console.error(chalk.gray(`  原始错误：${detailed.failure.detail}\n`))
+        }
+        process.exit(1)
+        return
+      }
       // 拼错的 ID 会被 resolveTalker 原样放行 ⇒ 取不到消息。这里补一句话把两种情况分开，
       // 但**不改退出码、也不改 success**（"没有消息"不是错误，脚本与 MCP 依赖这一点）。
       let note = ''
@@ -2757,6 +2817,99 @@ program
   })
 
 // ==================== export ====================
+/** Python 脚本失败时的可读信息：优先用脚本自己给的 error，别再套一层 stdout。 */
+function pythonFailureMessage(e: any, fallback: string): string {
+  const stdout = String(e?.stdout ?? '')
+  const lines = stdout.split(String.fromCharCode(10)).filter((x) => x.trim())
+  const line = lines.length ? lines[lines.length - 1] : ''
+  if (line) {
+    try {
+      const parsed = JSON.parse(line)
+      if (parsed && typeof parsed.error === 'string' && parsed.error) return parsed.error
+    } catch {
+      // 不是 JSON 就退回通用格式化
+    }
+  }
+  return safeSubprocessError(e, fallback)
+}
+
+/** 一次导出：媒体抽取 + 格式分派 + 可选打包。批量与单条都走它，规则只有一份。 */
+async function runOneExport(
+  talker: string,
+  format: string,
+  opts: any,
+  limit: number,
+  from: number | undefined,
+  to: number | undefined,
+): Promise<{ result: any; media?: ExportResult; zip: { path: string; entries: number; encrypted: boolean } | null; error?: string }> {
+  const { execFile } = await import('child_process')
+  const { promisify } = await import('util')
+
+  let mediaResult: ExportResult | undefined
+  if (opts.media && (format === 'json' || format === 'txt' || format === 'excel')) {
+    const media = await exportService.extractMedia(talker, opts.output, !!opts.json, { fullImages: opts.fullImages === true }, limit, opts.date || '')
+    if (!media.success) {
+      return { result: media, zip: null, error: media.error || '媒体抽取失败' }
+    }
+    mediaResult = media
+  } else if (opts.media && format === 'html' && !opts.json) {
+    // HTML 的用法是"单文件可分享"，不写文档本体。静默忽略开关会让人以为它生效了。
+    console.error(chalk.gray('  提示：HTML 导出不含文档本体（单文件分享的用法），--media 对它不生效；'))
+    console.error(chalk.gray('        要连文档一起导出请用 md，或 json|txt|excel --media。'))
+  }
+
+  let result: any
+  switch (format) {
+    case 'json':
+      result = await exportService.exportJson(talker, opts.output, limit, from, to, opts.contract)
+      break
+    case 'txt':
+      result = await exportService.exportTxt(talker, opts.output, limit, from, to)
+      break
+    case 'html':
+      result = await exportService.exportHtml(talker, opts.output, limit, opts.date || '', from, to, !!opts.json, { fullImages: opts.fullImages === true, transcribe: opts.transcribe === true })
+      break
+    case 'md':
+      result = await exportService.exportMarkdown(talker, opts.output, limit, opts.date || '', from, to, !!opts.json, { fullImages: opts.fullImages === true })
+      break
+    case 'excel':
+      result = await exportService.exportExcel(talker, opts.output, limit, from, to)
+      break
+    default:
+      return { result: { success: false, error: `不支持的格式: ${format}` }, zip: null, error: 'INVALID_FORMAT' }
+  }
+
+  let zip: { path: string; entries: number; encrypted: boolean } | null = null
+  if (opts.zip && result?.success) {
+    // 只打包本次产物：导出文件 + 同名的 _assets 目录 + 媒体报告。
+    // 绝不打整个输出目录——那会把以前导出的别的会话一起带进去。
+    const outDir = join(opts.output)
+    const base = (result.path ? result.path.replace(/\\/g, '/').split('/').pop() ?? '' : '').replace(/\.[^.]+$/, '')
+    const includes: string[] = []
+    if (result.path && existsSync(result.path)) includes.push(result.path)
+    for (const cand of [join(outDir, `${base}_assets`), join(outDir, `${base}_media.json`)]) {
+      if (existsSync(cand)) includes.push(cand)
+    }
+    if (includes.length === 0) return { result, zip: null, error: '没有可打包的产物' }
+    const zipPath = join(outDir, `${base}.zip`)
+    const argv = [join(resolvePackageRoot(), 'scripts', 'archive_zip.py'), '--out', zipPath]
+    for (const inc of includes) argv.push('--src', inc)
+    if (opts.password) argv.push('--password', String(opts.password))
+    try {
+      const { stdout } = await promisify(execFile)(getPythonCommand(), argv, {
+        timeout: 300_000, maxBuffer: 4 * 1024 * 1024, env: createPythonProcessEnv({}),
+      })
+      const line = stdout.trim().split(/\r?\n/).filter(Boolean).pop() ?? '{}'
+      const parsed = JSON.parse(line)
+      if (!parsed.success) throw new Error(parsed.error || '打包失败')
+      zip = { path: parsed.path, entries: parsed.entries, encrypted: parsed.encrypted }
+    } catch (e: any) {
+      return { result, zip: null, error: safeSubprocessError(e, '打包失败') }
+    }
+  }
+  return { result, media: mediaResult, zip }
+}
+
 program
   .command('export <talker> <format>')
   .description('导出聊天记录 (支持 wxid / 昵称 / 备注 / 序号)')
@@ -2771,6 +2924,8 @@ program
   .option('--full-images', '使用原图而非微信缓存缩略图（更清晰，但导出慢数倍）')
   .option('--transcribe', '把未缓存的语音就地转写（云端 ASR，音频会出网；不加则只读缓存，未转写的显示 [语音 N″]）')
   .option('--media', 'json/txt/excel 导出时一并抽出图片与文档（落盘到 <输出>/<会话>_assets，并在导出物里给出相对路径）')
+  .option('--zip', '导出完成后打成一个 ZIP（只含本次产物，不含输出目录里其它会话）')
+  .option('--password <pw>', '与 --zip 一起用：WinZip AES-256 加密（需要 Python 包 pyzipper）')
   .action(async (talkerInput: string, format: string, opts) => {
     const validFormats = ['json', 'txt', 'html', 'md', 'excel']
     if (!validFormats.includes(format)) {
@@ -2826,39 +2981,15 @@ program
     // 抽取那一步的媒体摘要留在这里：`--media` 的调用者（机器调用）应当能从结果里直接读到
     // "各状态多少条、报告叫什么"，而不必去翻 Python 的 stdout。
     let extracted: ExportResult | undefined
-    if (opts.media && (format === 'json' || format === 'txt' || format === 'excel')) {
-      const media = await exportService.extractMedia(talker, opts.output, !!opts.json, { fullImages: opts.fullImages === true }, limit, opts.date || '')
-      extracted = media
-      if (!media.success) {
-        if (opts.json) console.log(JSON.stringify({ success: false, code: 'MEDIA_EXPORT_FAILED', error: media.error || '媒体抽取失败' }))
-        else console.log(chalk.red(`✗ 媒体抽取失败: ${media.error}`))
-        process.exit(1)
-      }
-    } else if (opts.media && format === 'html') {
-      // HTML 的用法是"单文件可分享"，所以它不写文档本体（把几 MB 的 PDF 内嵌进网页，既打不开也把文件撑大）。
-      // 静默忽略这个开关会让人以为它生效了 —— 明说一句，并给出该用哪个格式。
-      if (!opts.json) {
-        console.error(chalk.gray('  提示：HTML 导出不含文档本体（单文件分享的用法），--media 对它不生效；'))
-        console.error(chalk.gray('        要连文档一起导出请用 md，或 json|txt|excel --media。'))
-      }
-    }
-    switch (format) {
-      case 'json':
-        result = await exportService.exportJson(talker, opts.output, limit, from, to, opts.contract)
-        break
-      case 'txt':
-        result = await exportService.exportTxt(talker, opts.output, limit, from, to)
-        break
-      case 'html':
-        result = await exportService.exportHtml(talker, opts.output, limit, opts.date || '', from, to, !!opts.json, { fullImages: opts.fullImages === true, transcribe: opts.transcribe === true })
-        break
-      case 'md':
-        // markdown + 图片落盘（`<输出>/<talker>_assets/`）；json/txt/excel 之后会自动带上那些图。
-        result = await exportService.exportMarkdown(talker, opts.output, limit, opts.date || '', from, to, !!opts.json, { fullImages: opts.fullImages === true })
-        break
-      case 'excel':
-        result = await exportService.exportExcel(talker, opts.output, limit, from, to)
-        break
+    let zipInfo: { path: string; entries: number; encrypted: boolean } | null = null
+    const one = await runOneExport(talker, format, opts, limit, from, to)
+    result = one.result
+    extracted = one.media ?? undefined
+    zipInfo = one.zip
+    if (one.error && !one.result?.success) {
+      if (opts.json) console.log(JSON.stringify({ success: false, code: 'EXPORT_FAILED', error: one.error }))
+      else console.log(chalk.red(`✗ ${one.error}`))
+      process.exit(1)
     }
 
     if (result?.success) {
@@ -2871,13 +3002,203 @@ program
         // 媒体摘要：html/md 那条由导出自己产出（Python 的 media_json_summary），
         // json/txt/excel 的 `--media` 则由上面那次抽取产出 —— 两条都是同一份词汇。
         media: result.media ?? extracted?.media ?? null,
+        ...(zipInfo ? { zip: zipInfo } : {}),
       }, null, 2))
-      else console.log(chalk.green(`✓ 导出成功: ${result.path}`))
+      else {
+        console.log(chalk.green(`✓ 导出成功: ${result.path}`))
+        if (zipInfo) {
+          console.log(chalk.green(`✓ 已打包: ${zipInfo.path}（${zipInfo.entries} 个条目${zipInfo.encrypted ? '，AES-256 加密' : ''}）`))
+        }
+      }
     } else {
       if (opts.json) console.log(JSON.stringify({ success: false, code: 'EXPORT_FAILED', error: result?.error || '导出失败' }))
       else console.log(chalk.red(`✗ 导出失败: ${result?.error}`))
       process.exit(1)
     }
+  })
+
+/**
+ * 批量导出用的会话解析：**绝不 `process.exit`**。
+ *
+ * `resolveTalker` 在失败/歧义时直接退出进程——单条命令里合理，批量里会让整批
+ * 死在一个拼错的名字上。这里返回 `{ok, talker, error}`，由调用方决定怎么记。
+ */
+async function resolveTalkerQuiet(raw: string): Promise<{ ok: boolean; talker?: string; error?: string }> {
+  // 直接复用核心解析器：它**抛异常**而不是退出进程，语义（序号/昵称/备注/wxid）
+  // 因此与单条 export 完全一致，不会出现"单条能导、批量导不了"。
+  const text = String(raw || '').trim()
+  if (!text) return { ok: false, error: '空的会话名' }
+  try {
+    const talker = await resolveTalkerCore(text, { interactive: false })
+    return { ok: true, talker }
+  } catch (e: any) {
+    const msg = String(e?.message ?? e)
+    return { ok: false, error: msg.length > 120 ? msg.slice(0, 120) : msg }
+  }
+}
+
+// ==================== emoji（表情包）====================
+const emojiCmd = program
+  .command('emoji')
+  .description('表情包：按专辑导出表情本体，以及收藏表情')
+
+emojiCmd
+  .command('export')
+  .description('导出表情包专辑与收藏表情（需管理员终端：seed 要扫进程内存）')
+  .option('-o, --output <dir>', '输出目录', './output/emoji')
+  .option('--json', '输出 JSON 格式')
+  .action(async (opts) => {
+    const { execFile: execFileAsync } = await import('child_process')
+    const { promisify: promisifyFn } = await import('util')
+    try {
+      const { stdout } = await promisifyFn(execFileAsync)(
+        getPythonCommand(),
+        [join(resolvePackageRoot(), 'scripts', 'emoji_export.py'), '--out', opts.output],
+        { timeout: 900_000, maxBuffer: 8 * 1024 * 1024, env: createPythonProcessEnv({}) },
+      )
+      const line = stdout.trim().split(/\r?\n/).filter(Boolean).pop() ?? '{}'
+      const r = JSON.parse(line)
+      if (opts.json) {
+        console.log(JSON.stringify(r, null, 2))
+        if (!r.success) process.exit(1)
+        return
+      }
+      if (!r.success) {
+        if (opts.json) console.log(JSON.stringify({ success: false, code: 'EMOJI_EXPORT_FAILED', error: r.error || '导出失败' }))
+        console.log(chalk.red(`✗ ${r.error || '导出失败'}`))
+        process.exit(1)
+      }
+      console.log(chalk.green(`✓ 表情已导出: ${r.path}`))
+      console.log(chalk.gray(`  收藏 ${r.favourites} 个 ｜ 专辑 ${r.packs} 个`))
+      if (r.notes) console.log(chalk.gray(`  ${r.notes} 条说明写在 manifest.json 里`))
+      console.log(chalk.gray('  打开 index.html 可离线浏览'))
+    } catch (e: any) {
+      const msg = pythonFailureMessage(e, '表情导出失败')
+      if (opts.json) console.log(JSON.stringify({ success: false, code: 'EMOJI_EXPORT_FAILED', error: msg }))
+      else console.log(chalk.red(`✗ ${msg}`))
+      process.exit(1)
+    }
+  })
+
+// ==================== export-batch（批量导出）====================
+program
+  .command('export-batch <format>')
+  .description('批量导出多个会话（失败隔离；可逐项打包）')
+  .option('--batch <spec>', '会话列表：逗号分隔的 序号 / wxid / 昵称')
+  .option('--all', '导出全部会话（受 --max 限制）')
+  .option('--max <number>', '--all 时最多导出多少个会话', '20')
+  .option('-o, --output <dir>', '输出目录 (default: "./output")')
+  .option('-n, --limit <number>', '每个会话最大消息数（0=全量）', '0')
+  .option('-d, --date <YYYY-MM-DD>', '仅导出指定日期的消息')
+  .option('--from <date>', '起始日期')
+  .option('--to <date>', '结束日期')
+  .option('--contract <name>', 'JSON 数据契约：raw 或 weflow-v1', 'raw')
+  .option('--media', 'json/txt/excel 导出时一并抽出图片与文档')
+  .option('--full-images', '使用原图而非缩略图')
+  .option('--zip', '每个会话单独打成一个 ZIP')
+  .option('--password <pw>', '与 --zip 一起用：Win32 AES-256 加密')
+  .option('--non-interactive', '禁止交互选择')
+  .option('--json', '输出 JSON 格式')
+  .action(async (format: string, opts) => {
+    const validFormats = ['json', 'txt', 'html', 'md', 'excel']
+    if (!validFormats.includes(format)) {
+      if (opts.json) console.log(JSON.stringify({ success: false, code: 'INVALID_FORMAT', error: '导出格式无效', supported: validFormats }))
+      else console.log(chalk.red(`导出格式无效，可用: ${validFormats.join(', ')}`))
+      process.exit(1)
+    }
+    if (!configService.isConfigured()) {
+      if (opts.json) console.log(JSON.stringify({ success: false, code: 'NOT_INITIALIZED', error: '未完成初始化' }))
+      else { console.log(chalk.red('\n❌ 还没配置')); console.log(chalk.gray('  运行: weflow-cli init\n')) }
+      process.exit(1)
+    }
+
+    const limit = parseCliInteger(opts.limit, 'limit', 0, 100000, !!opts.json)
+    const maxSessions = parseCliInteger(opts.max, 'max', 1, 500, !!opts.json)
+
+    // 目标列表：--batch 显式给，或 --all 取前 N 个
+    let targets: string[] = []
+    if (opts.batch) {
+      targets = String(opts.batch).split(',').map((x: string) => x.trim()).filter(Boolean)
+    } else if (opts.all) {
+      const sessions = await chatService.listSessions(undefined, maxSessions)
+      targets = sessions.map((x) => x.username).filter(Boolean)
+    } else {
+      const msg = '要给 --batch <序号/wxid/昵称>，或者 --all'
+      if (opts.json) console.log(JSON.stringify({ success: false, code: 'NO_TARGET', error: msg }))
+      else console.log(chalk.red(msg))
+      process.exit(1)
+    }
+    if (targets.length === 0) {
+      if (opts.json) console.log(JSON.stringify({ success: true, total: 0, succeeded: 0, failed: 0, items: [] }))
+      else console.log(chalk.gray('没有可导出的会话'))
+      return
+    }
+
+    let from: number | undefined
+    let to: number | undefined
+    try {
+      const range = resolveExportDateRange({
+        date: opts.date, from: opts.from, to: opts.to,
+        preserveDateForRichHtml: format === 'html',
+      })
+      from = range.from
+      to = range.to
+    } catch (error) {
+      const dateError = error instanceof DateRangeError ? error : new DateRangeError('INVALID_DATE', '导出日期无效')
+      if (opts.json) console.log(JSON.stringify({ success: false, code: dateError.code, error: dateError.message }))
+      else console.log(chalk.red(dateError.message))
+      process.exit(1)
+    }
+
+    const items: any[] = []
+    let ok = 0
+    for (let i = 0; i < targets.length; i++) {
+      const raw = targets[i]
+      const label = `[${i + 1}/${targets.length}]`
+      try {
+        const resolved = await resolveTalkerQuiet(raw)
+        if (!resolved.ok) {
+          items.push({ talker: raw, success: false, path: null, count: null, zip: null, error: resolved.error })
+          if (!opts.json) console.error(chalk.red(`${label} ✗ ${raw}: ${resolved.error}`))
+          continue
+        }
+        const talker = resolved.talker as string
+        if (!opts.json) console.error(chalk.gray(`${label} 导出 ${talker} ...`))
+        const one = await runOneExport(talker, format, opts, limit, from, to)
+        const success = !!one.result?.success && !one.error
+        if (success) ok++
+        items.push({
+          talker, success,
+          path: one.result?.path ?? null,
+          count: one.result?.count ?? null,
+          zip: one.zip ?? null,
+          error: success ? null : (one.error || one.result?.error || '导出失败'),
+        })
+        if (!opts.json) {
+          if (success) console.error(chalk.green(`${label} ✓ ${one.result?.count ?? 0} 条`))
+          else console.error(chalk.red(`${label} ✗ ${one.error || one.result?.error || '失败'}`))
+        }
+      } catch (e: any) {
+        // 失败隔离：一个会话出错不中断整批
+        items.push({ talker: raw, success: false, path: null, count: null, zip: null, error: safeSubprocessError(e, '失败') })
+        if (!opts.json) console.error(chalk.red(`${label} ✗ ${safeSubprocessError(e, '失败')}`))
+      }
+    }
+
+    const summary = {
+      success: ok > 0, format, total: targets.length, succeeded: ok,
+      failed: targets.length - ok, items,
+    }
+    if (opts.json) {
+      console.log(JSON.stringify(summary, null, 2))
+    } else {
+      console.log('')
+      console.log(chalk.cyan(`批量导出完成：成功 ${ok} / ${targets.length}`))
+      for (const it of items) {
+        if (!it.success) console.log(chalk.red(`  ✗ ${it.talker}: ${it.error}`))
+      }
+    }
+    if (ok === 0) process.exit(1)
   })
 
 // ==================== evidence ====================
@@ -3013,9 +3334,53 @@ program
   .option('-t, --timeout <ms>', '超时时间(毫秒)', '60000')
   .option('--force', '即使已有本地配置也执行捕获')
   .option('--dry-run', '仅预览，不扫描进程内存或捕获密钥')
+  .option('--scan', '改用内存扫描取密钥（不注入 DLL、不需要数据库打开事件）')
+  .option('--save', '与 --scan 一起用：把「盐 → 密钥」写进配置（dbKeyMap），读库时优先使用')
+  .option('--time-budget <sec>', '--scan 的扫描时间上限（秒）', '120')
   .option('--yes', '确认启动人工密钥捕获流程')
   .option('--json', '输出机器可读预览；实际捕获必须在交互终端执行')
   .action(async (opts) => {
+    if (opts.scan) {
+      // 内存扫描：不注入 DLL、不等数据库打开事件。微信 4.x 连接常驻，等事件的路径
+      // 在"没重启过客户端"时永远等不到（实测 180 秒 1451 次轮询为空）。
+      const { execFile: execFileAsync } = await import('child_process')
+      const { promisify: promisifyFn } = await import('util')
+      const argv = [join(resolvePackageRoot(), 'scripts', 'dbkey_scan.py'),
+                    '--json', '--time-budget', String(parseCliInteger(opts.timeBudget, 'time-budget', 5, 900, !!opts.json))]
+      try {
+        const { stdout } = await promisifyFn(execFileAsync)(getPythonCommand(), argv, {
+          timeout: 900_000, maxBuffer: 8 * 1024 * 1024, env: createPythonProcessEnv({}),
+        })
+        const parts = String(stdout).split(String.fromCharCode(10)).filter((x) => x.trim())
+        const line = parts.length ? parts[parts.length - 1] : '{}'
+        const r = JSON.parse(line)
+        if (opts.json) {
+          if (opts.save && r.ok && r.keys) configService.set('dbKeyMap', JSON.stringify(r.keys))
+          console.log(JSON.stringify(r, null, 2))
+          if (!r.ok) process.exit(1)
+          return
+        }
+        if (!r.ok) {
+          console.log(chalk.red(`✗ ${r.error || '扫描未命中'}`))
+          if (r.diag) console.log(chalk.gray(`  诊断: ${JSON.stringify(r.diag)}`))
+          process.exit(1)
+        }
+        if (opts.save && r.keys && typeof r.keys === 'object') {
+          // 只存 {盐: 密钥}，读库时 derive_database_key 按 salt 精确命中；不命中就退回 passphrase
+          configService.set('dbKeyMap', JSON.stringify(r.keys))
+          console.log(chalk.gray(`  已写入配置 dbKeyMap（${Object.keys(r.keys).length} 个库的密钥，lock: 加密）`))
+        }
+        console.log(chalk.green(`✓ 扫描到密钥（${r.path}）`))
+        console.log(chalk.gray(`  可解密 ${r.verifiedCount}/${r.saltTotal} 个库 ｜ 扫描 ${r.scannedMb} MB ｜ 候选 ${r.candidates} 个 ｜ ${r.elapsedMs} ms`))
+        console.log(chalk.gray(`  首个验证库: ${r.verifiedAgainst} ｜ key ${r.keyMasked || '（已隐藏）'}`))
+        return
+      } catch (e: any) {
+        const msg = pythonFailureMessage(e, '内存扫描失败')
+        if (opts.json) console.log(JSON.stringify({ ok: false, code: 'DBKEY_SCAN_FAILED', error: msg }))
+        else console.log(chalk.red(`✗ ${msg}`))
+        process.exit(1)
+      }
+    }
     const configured = configService.isConfigured()
     const preview = {
       success: true,
@@ -3776,6 +4141,42 @@ auditCmd
     }
   })
 
+// ==================== media-export (本地缓存媒体解密导出) ====================
+// 与 `media`（用 hardlink.db 做 md5 精确匹配）分工不同：
+// 这个命令真的把 `msg/attach` 下的 .dat 解成图片、把 `msg/video` 的 mp4 复制出来。
+program
+  .command('media-export')
+  .description('解密本地缓存的图片（.dat V2）并复制视频；只读、不联网')
+  .option('--since <YYYY-MM>', '起始月份')
+  .option('--until <YYYY-MM>', '结束月份')
+  .option('--out <dir>', '输出目录（默认 output/media）')
+  .option('--workers <n>', '并发数', '6')
+  .option('--limit <n>', '最多处理多少个 .dat（0=不限）', '0')
+  .option('--no-video', '只导出图片，不复制视频')
+  .option('--no-wxam', '不解码 WxAM 原图（只解明文缩略图）')
+  .option('--ffmpeg <path>', 'ffmpeg 路径（默认取环境变量 WEFLOW_FFMPEG 或 PATH）')
+  .option('--dry-run', '只统计，不落盘')
+  .option('--json', '输出 JSON')
+  .action(async (opts) => {
+    const { spawn } = await import('child_process')
+    const script = join(resolvePackageRoot(), 'scripts', 'media_export.py')
+    const args = [script]
+    if (opts.since) args.push('--since', opts.since)
+    if (opts.until) args.push('--until', opts.until)
+    if (opts.out) args.push('--out', opts.out)
+    args.push('--workers', String(parseCliInteger(opts.workers, 'workers', 1, 32, !!opts.json)))
+    if (opts.limit && opts.limit !== '0') {
+      args.push('--limit', String(parseCliInteger(opts.limit, 'limit', 1, 100000, !!opts.json)))
+    }
+    if (opts.video === false) args.push('--no-video')
+    if (opts.wxam === false) args.push('--no-wxam')
+    if (opts.ffmpeg) args.push('--ffmpeg', String(opts.ffmpeg))
+    if (opts.dryRun) args.push('--dry-run')
+    if (opts.json) args.push('--json')
+    const child = spawn(getPythonCommand(), args, { stdio: 'inherit', windowsHide: true })
+    child.on('exit', (code) => process.exit(code || 0))
+  })
+
 // ==================== sns (朋友圈本地缓存) ====================
 const snsCmd = program
   .command('sns')
@@ -4027,6 +4428,50 @@ snsCmd
       }
     } catch (e: any) {
       console.log(chalk.red(`\n❌ 错误: ${e.message}`))
+    }
+  })
+
+snsCmd
+  .command('export')
+  .description('导出朋友圈归档（文字 + 媒体地址清单，输出 index.html / posts.json）')
+  .option('-o, --output <dir>', '输出目录', './output/sns')
+  .option('-n, --limit <number>', '最多多少条（0=全部）', '0')
+  .option('-u, --user <wxid>', '只看某个 wxid（子串匹配）')
+  .option('--since <date>', '起始日期 YYYY-MM-DD')
+  .option('--until <date>', '结束日期 YYYY-MM-DD')
+  .option('--json', '输出 JSON 格式')
+  .action(async (opts) => {
+    const { execFile: execFileAsync } = await import('child_process')
+    const { promisify: promisifyFn } = await import('util')
+    const argv = [join(resolvePackageRoot(), 'scripts', 'sns_export.py'), '--out', opts.output,
+                  '--limit', String(opts.limit)]
+    if (opts.user) argv.push('--user', String(opts.user))
+    if (opts.since) argv.push('--since', String(opts.since))
+    if (opts.until) argv.push('--until', String(opts.until))
+    try {
+      const { stdout } = await promisifyFn(execFileAsync)(getPythonCommand(), argv, {
+        timeout: 600_000, maxBuffer: 8 * 1024 * 1024, env: createPythonProcessEnv({}),
+      })
+      const line = stdout.trim().split(/\r?\n/).filter(Boolean).pop() ?? '{}'
+      const r = JSON.parse(line)
+      if (opts.json) {
+        console.log(JSON.stringify(r, null, 2))
+        if (!r.success) process.exit(1)
+        return
+      }
+      if (!r.success) {
+        if (opts.json) console.log(JSON.stringify({ success: false, code: 'SNS_EXPORT_FAILED', error: r.error || '导出失败' }))
+        console.log(chalk.red(`✗ ${r.error || '导出失败'}`))
+        process.exit(1)
+      }
+      console.log(chalk.green(`✓ 朋友圈已导出: ${r.path}`))
+      console.log(chalk.gray(`  ${r.posts} 条动态 ｜ 媒体地址 ${r.media} 个`))
+      if (r.notes) console.log(chalk.gray(`  ${r.notes} 条说明写在 manifest.json 里`))
+    } catch (e: any) {
+      const msg = pythonFailureMessage(e, '朋友圈导出失败')
+      if (opts.json) console.log(JSON.stringify({ success: false, code: 'SNS_EXPORT_FAILED', error: msg }))
+      else console.log(chalk.red(`✗ ${msg}`))
+      process.exit(1)
     }
   })
 
@@ -5203,6 +5648,9 @@ program
         .option('--wiki-limit <n>', '概念编译数', '20')
         .option('--source <name>', '仅处理指定公众号，可重复使用', (value: string, previous: string[]) => [...previous, value], [] as string[])
         .option('--skip-classify', '跳过 AI 后处理')
+        // 深度解析默认不做：每篇一次 2000 token 调用，168 篇串行约 40 分钟，
+        // 产出只有 AI/学术 两栏会看。想要细看的那天显式加 --deep。
+        .option('--deep', '做深度解析 + 行动建议（默认不做）')
         // 这两个**默认不做**：Obsidian 自带的图谱视图是实时的，写一次 vault 图谱就重画一次。
         .option('--with-wiki', '把概念页写进 Obsidian Vault（默认不写：图谱只在你说了才变）')
         .option('--with-vault', '把当天内容副本同步进 Obsidian Vault（默认不写）')
@@ -5287,6 +5735,7 @@ program
           if (opts.date) args.push('--date', opts.date)
           for (const source of sources) args.push('--source', source)
           if (opts.skipClassify) args.push('--skip-classify')
+          if (opts.deep) args.push('--deep')
           if (opts.withWiki) args.push('--with-wiki')
           if (opts.withVault) args.push('--with-vault')
           if (opts.skipHtml) args.push('--skip-html')
@@ -5667,7 +6116,9 @@ program
     const pkgRoot = resolvePackageRoot()
     const args = ['--vault', opts.vault]
     // 也读配置：`config set deepseekApiKey` 之后不该还要求传参或设环境变量
-    const apiKey = opts.apiKey || process.env.DEEPSEEK_API_KEY || configService.get('deepseekApiKey') || ''
+
+
+    const apiKey = resolveAiKey(opts.apiKey)
     if (opts.withAi && !opts.dryRun) {
       if (!apiKey) {
         if (opts.json) console.log(JSON.stringify({ success: false, code: 'AI_KEY_REQUIRED', action }))
@@ -7634,7 +8085,7 @@ program
     const date = opts.date || (opts.yesterday
       ? isoDate(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1))
       : localDate)
-    const apiKey = opts.apiKey || process.env.DEEPSEEK_API_KEY || configService.get('deepseekApiKey') || ''
+    const apiKey = resolveAiKey(opts.apiKey)
     const noAi = opts.ai === false || configService.get('dailyAiEnabled') === 'false'
     const dailyLog = (...values: any[]) => opts.json ? console.error(...values) : console.log(...values)
 
@@ -8541,7 +8992,7 @@ assistantCmd
     const { isDaemonAlive, tailLog, rotateLogIfNeeded } = await import('../src/services/assistantDaemon.js')
     const { alive, pid } = isDaemonAlive()
     const token = configService.get('wechatOcToken')
-    const aiKey = configService.get('deepseekApiKey')
+    const aiKey = resolveAiKey()
     const { privacyGate } = await import('../src/services/assistantPrivacy.js')
     const { readEndpoint } = await import('../src/panel/endpoint.js')
     const wl = String(configService.get('assistantWhitelist') || '').trim()
@@ -8632,6 +9083,193 @@ assistantCmd
       for (const line of describeTurn(turn)) console.log(line)
       console.log('')
     }
+  })
+
+assistantCmd
+  .command('eval')
+  .description('跑助手评测（真模型、假数据）：分维度打分 + 稳定性 + 与基线对比')
+  .option('--case <id>', '只跑这些用例（逗号分隔，或多次使用）', (v: string, acc: string[]) => { acc.push(...v.split(',').map(s => s.trim()).filter(Boolean)); return acc }, [] as string[])
+  .option('--category <name>', '只跑这些维度（routing/answer/honesty/memory/multi/privacy/robustness）', (v: string, acc: string[]) => { acc.push(...v.split(',').map(s => s.trim()).filter(Boolean)); return acc }, [] as string[])
+  .option('--repeats <n>', '每条重复跑几次（≥2 才有稳定性指标）', '1')
+  .option('--temperature <n>', '采样温度；默认 0（评测固定值，线上默认 0.4）', '0')
+  .option('--json', '输出机器可读报告')
+  .option('--save-baseline <path>', '把这次报告存成 JSON 基线')
+  .option('--baseline <path>', '与一份基线报告对比')
+  .option('--list', '列出所有用例（id / 维度 / 问句），不跑')
+  .action(async (opts) => {
+    const { EVAL_CASES, EVAL_CATEGORIES } = await import('../src/services/assistantEval.js')
+
+    if (opts.list) {
+      if (opts.json) {
+        console.log(JSON.stringify(EVAL_CASES.map(c => ({
+          id: c.id, category: c.category,
+          question: c.question ?? (c.turns ?? []).join(' → '),
+        })), null, 1))
+        return
+      }
+      const byCat = new Map<string, number>()
+      for (const c of EVAL_CASES) byCat.set(c.category, (byCat.get(c.category) ?? 0) + 1)
+      console.log(chalk.bold(`\n评测集：${EVAL_CASES.length} 条用例，${byCat.size} 个维度\n`))
+      for (const [key, label] of Object.entries(EVAL_CATEGORIES)) {
+        const rows = EVAL_CASES.filter(c => c.category === key)
+        if (!rows.length) continue
+        console.log(chalk.cyan(`  ${label}（${rows.length}）`))
+        for (const c of rows) {
+          const q = c.question ?? (c.turns ?? []).join(' → ')
+          console.log(chalk.gray(`    ${c.id.padEnd(30)} ${q.slice(0, 42)}`))
+        }
+      }
+      console.log('')
+      return
+    }
+
+    const { runEvalSuite, precheckModel } = await import('../src/services/assistantEvalRunner.js')
+    const { formatReport } = await import('../src/services/assistantEvalReport.js')
+
+    const repeats = parseCliInteger(opts.repeats, 'repeats', 1, 20, !!opts.json)
+    if (!opts.json) {
+      console.log(chalk.bold('\n助手评测：真模型、假数据'))
+      console.log(chalk.gray('  （合成会话/消息；不读你的真实聊天记录）\n'))
+    }
+
+    let outcome
+    try {
+      outcome = await runEvalSuite({
+        only: opts.case, categories: opts.category, repeats, precheck: precheckModel,
+        temperature: Number(opts.temperature),
+        onCaseDone: opts.json ? undefined : (result, i, total) => {
+          const mark = result.problems.length ? chalk.red('✗') : chalk.green('✓')
+          const q = result.spec.question ?? (result.spec.turns ?? []).join(' → ')
+          console.log(`  ${mark} [${String(i).padStart(3)}/${total}] ${result.spec.id.padEnd(28)} ${chalk.gray(q.slice(0, 30))}`)
+        },
+      })
+    } catch (error: any) {
+      console.log(chalk.red(`\n✗ ${error?.message ?? error}\n`))
+      process.exit(1)
+    }
+
+    if (outcome.unavailable) {
+      if (opts.json) {
+        console.log(JSON.stringify({ success: false, code: 'MODEL_NOT_CONFIGURED', error: outcome.unavailable }))
+      } else {
+        console.log(chalk.yellow(`\n${outcome.unavailable}\n`))
+      }
+      // 退出码 2 = "没跑"，与"跑了但有失败"(1) 区分开：CI 上这两件事要能分开处理
+      process.exit(2)
+    }
+
+    const report = outcome.report!
+    let baseline
+    if (opts.baseline) {
+      const fs = await import('fs')
+      try {
+        baseline = JSON.parse(fs.readFileSync(String(opts.baseline), 'utf8'))
+      } catch (error: any) {
+        console.log(chalk.red(`\n✗ 读不到基线 ${opts.baseline}: ${error?.message}\n`))
+        process.exit(1)
+      }
+    }
+
+    if (opts.saveBaseline) {
+      const fs = await import('fs')
+      fs.writeFileSync(String(opts.saveBaseline), JSON.stringify(report, null, 1), 'utf8')
+      if (!opts.json) console.log(chalk.gray(`\n  基线已保存: ${opts.saveBaseline}`))
+    }
+
+    if (opts.json) {
+      console.log(JSON.stringify({ success: true, report, results: outcome.results.map(r => ({
+        id: r.spec.id, category: r.spec.category, problems: r.problems, warnings: r.warnings,
+      })) }))
+    } else {
+      console.log('\n' + formatReport(report, { baseline }))
+      console.log('')
+    }
+
+    // 有失败的用例就让退出码非零：CI 靠它判断，而不是靠人读输出
+    if (report.perCase.some(c => c.passRate < 1)) process.exit(1)
+  })
+
+assistantCmd
+  .command('rsi')
+  .description('评测 → 失败分桶 → 指出下一个该修的 harness 机制（递归自我改进的度量环，D-170）')
+  .option('--case <id>', '只跑这些用例（逗号分隔，或多次使用）', (v: string, acc: string[]) => { acc.push(...v.split(',').map(s => s.trim()).filter(Boolean)); return acc }, [] as string[])
+  .option('--category <name>', '只跑这些维度（routing/answer/honesty/memory/multi/privacy/robustness）', (v: string, acc: string[]) => { acc.push(...v.split(',').map(s => s.trim()).filter(Boolean)); return acc }, [] as string[])
+  .option('--repeats <n>', '每条重复跑几次（≥2 才看得出来"忽好忽坏"）', '1')
+  .option('--temperature <n>', '采样温度；默认 0（评测固定值，线上默认 0.4）', '0')
+  .option('--json', '输出机器可读结果')
+  .option('--record', '把这一轮追加进账本（默认只读不写）')
+  .option('--ledger <n>', '顺便列出最近几条账本记录', '0')
+  .action(async (opts) => {
+    const { runEvalSuite, precheckModel } = await import('../src/services/assistantEvalRunner.js')
+    const { buildRsiReport, formatRsiReport, toLedgerEntry, appendLedger, ledgerPath, readLedger } =
+      await import('../src/services/assistantRsi.js')
+
+    const repeats = parseCliInteger(opts.repeats, 'repeats', 1, 20, !!opts.json)
+    const ledgerLimit = parseCliInteger(opts.ledger, 'ledger', 0, 200, !!opts.json)
+
+    let outcome
+    try {
+      outcome = await runEvalSuite({
+        only: opts.case, categories: opts.category, repeats, precheck: precheckModel,
+        temperature: Number(opts.temperature),
+        onCaseDone: opts.json ? undefined : (result, i, total) => {
+          const mark = result.problems.length ? chalk.red('✗') : chalk.green('✓')
+          console.log(`  ${mark} [${String(i).padStart(3)}/${total}] ${result.spec.id.padEnd(28)}`
+            + chalk.gray(result.problems[0]?.slice(0, 40) ?? ''))
+        },
+      })
+    } catch (error: any) {
+      console.log(chalk.red(`\n✗ ${error?.message ?? error}\n`))
+      process.exit(1)
+    }
+
+    if (outcome.unavailable) {
+      if (opts.json) {
+        console.log(JSON.stringify({ success: false, code: 'MODEL_NOT_CONFIGURED', error: outcome.unavailable }))
+      } else {
+        console.log(chalk.yellow(`\n${outcome.unavailable}\n`))
+      }
+      process.exit(2)
+    }
+
+    // 模型名只用来**标注**这一轮是谁跑的：账本里没有模型名，跨轮对比就变成拿两种模型的分数
+    // 相减，那是这个仓库反复要挡的"看起来很进步的假信号"。
+    const model = (process.env.WEFLOW_AI_MODEL ?? '').trim()
+      || String((await import('../src/services/configService.js')).configService.get('aiModel') || '').trim()
+      || String((await import('../src/services/configService.js')).configService.get('localModel') || '').trim()
+      || 'unknown'
+
+    const rsi = buildRsiReport(outcome.report!, outcome.results)
+    // 上一轮取**记录里的最后一条**：不是"上一次跑"，而是"上一次真的记下来的那一轮"
+    const previous = readLedger(1)[0]
+
+    if (opts.json) {
+      console.log(JSON.stringify({ success: true, model, temperature: outcome.temperature, rsi,
+        ledgerPath: ledgerPath(), previous: previous ?? null }))
+    } else {
+      console.log('\n' + formatRsiReport(rsi, { model, temperature: outcome.temperature,
+        baseline: previous }))
+      console.log('')
+    }
+
+    if (opts.record) {
+      const path = appendLedger(toLedgerEntry(rsi, model))
+      if (!opts.json) console.log(chalk.gray(`  已记账: ${path}`))
+    } else if (!opts.json) {
+      console.log(chalk.gray(`  未记账（要留痕加 --record）：${ledgerPath()}`))
+    }
+
+    if (ledgerLimit > 0 && !opts.json) {
+      const rows = readLedger(ledgerLimit)
+      console.log(chalk.bold('\n账本（最近优先）'))
+      for (const row of rows.slice().reverse()) {
+        console.log(`  ${row.ts.slice(0, 16).replace('T', ' ')}  ${(row.score * 100).toFixed(1).padStart(5)}%  `
+          + `${row.model.padEnd(18)} 失败 ${row.failing.length} 条`)
+      }
+      console.log('')
+    }
+
+    if (rsi.failingByCategory.length) process.exit(1)
   })
 
 assistantCmd
@@ -8787,7 +9425,9 @@ program
 
     // ---------------------------------------------------------- 打开窗口
     const { resolveElectronBinary, resolveBrowserBinary, electronLaunchArgs,
-            browserLaunchArgs, browserProfileDir } = await import('../src/panel/launch.js')
+            browserLaunchArgs, browserProfileDir,
+            electronLaunchArgsNoSandbox, electronLaunchArgsWithProfile }
+        = await import('../src/panel/launch.js')
     const { isDaemonAlive, startDaemon } = await import('../src/services/assistantDaemon.js')
     const { weflowHome } = await import('../src/panel/endpoint.js')
 
@@ -8852,10 +9492,78 @@ program
     let url: string | null = null
     if (electron.found) {
       // argv 里**什么都没有**：不带 token、不带端口、不带 URL（命令行对同机任何进程可见）
-      const child = spawn(electron.found, electronLaunchArgs(join(resolvePackageRoot(), 'resources', 'panel')), {
-        detached: true, stdio: 'ignore', windowsHide: true,
-      })
-      child.unref()
+      //
+      // **不能 spawn 完就宣布成功**：某些 Windows 环境里 Chromium 沙箱初始化失败，
+      // 进程以 0x80000003 立刻退出、窗口根本不出现，而 CLI 已经打印了"✓ 面板已启动"。
+      // 所以先观察一个短窗口：真退出了，就用 --no-sandbox 重试一次；仍退出就如实报错。
+      const panelDir = join(resolvePackageRoot(), 'resources', 'panel')
+      // 捕获 stderr：Chromium 起不来时**原因全在 stderr**（例如
+      // `Lock file can not be created! Error code: 5`）。原来 `stdio: 'ignore'`
+      // 把它丢掉了，失败只剩一个看不懂的退出码。
+      const attempt = async (args: string[]) => {
+        const child = spawn(electron.found as string, args, {
+          detached: true, stdio: ['ignore', 'ignore', 'pipe'] as const, windowsHide: true,
+        })
+        let exitCode: number | null = null
+        let tail = ''
+        child.stderr?.on('data', (buf: Buffer) => {
+          tail = (tail + buf.toString('utf8')).slice(-600)
+        })
+        child.on('exit', (code) => { exitCode = code ?? -1 })
+        await new Promise((r) => setTimeout(r, 1200))
+        return { child, exitCode: exitCode as number | null, tail: tail.trim() }
+      }
+      // 用正则而不是 '\n' 字面量：这一行涉及多层转义，正则不受影响。
+      const lastLine = (t: string) => t.split(/\r?\n/).filter(Boolean).slice(-1)[0] || ''
+      // 换行用显式常量：这一行前后有多层转义，字面量反斜杠-n 会被逐层吃掉变成真换行。
+      const NL = String.fromCharCode(10)
+
+      const profileOverride = (process.env.WEFLOW_PANEL_USER_DATA_DIR || '').trim()
+      const chain: Array<{ label: string; args: string[] }> = [
+        { label: '默认参数', args: electronLaunchArgs(panelDir) },
+        { label: '--no-sandbox', args: electronLaunchArgsNoSandbox(panelDir) },
+      ]
+      if (profileOverride) {
+        // 有些机器在 C: 上禁止 Chromium 建单例锁（`Lock file can not be created`）。
+        // 这条是配置项而不是自动猜测：猜错盘会把面板缓存写到用户没想到的地方。
+        chain.push({
+          label: `--no-sandbox + --user-data-dir=${profileOverride}`,
+          args: electronLaunchArgsWithProfile(panelDir, profileOverride),
+        })
+      }
+
+      let started = false
+      let lastCode: number | null = null
+      let lastError = ''
+      for (const step of chain) {
+        const r = await attempt(step.args)
+        if (r.exitCode === null) {
+          if (step.label !== '默认参数') {
+            console.log(chalk.gray(`${NL}（默认启动失败，已用 ${step.label} 重试成功）`))
+          }
+          // **必须先断开 stderr 管道**：`unref()` 只让进程句柄不再保活，
+          // 但那个 pipe 还挂在事件循环上，CLI 会一直不返回（实测过）。
+          r.child.stderr?.destroy()
+          r.child.removeAllListeners()
+          r.child.unref()
+          started = true
+          break
+        }
+        lastCode = r.exitCode
+        lastError = lastLine(r.tail)
+      }
+
+      if (!started) {
+        const hint = profileOverride
+          ? ''
+          : '；若它是 `Lock file can not be created`，说明系统禁止在 C: 上建 Chromium 单例锁，'
+            + '可设 WEFLOW_PANEL_USER_DATA_DIR 指到另一个可写盘（例如 D:/weflow-panel-profile）'
+        const msg = `面板进程启动失败（退出码 ${lastCode}）。`
+          + (lastError ? ` 原始错误：${lastError}` : '') + hint
+        if (opts.json) console.log(JSON.stringify({ success: false, code: 'PANEL_EXITED', error: msg, ...preview }))
+        else console.log(chalk.red(`${NL}${msg}${NL}`))
+        process.exit(1)
+      }
       launched = 'electron'
     } else if (browser.found) {
       // 浏览器那条路只能靠一次性口令：它单次使用、60 秒过期，所以进命令行与浏览器历史都不算泄漏
@@ -9100,6 +9808,47 @@ program
         process.exit(1)
       }
       console.error(chalk.red(`\n${safeSubprocessError(e, '统计失败')}`))
+      process.exit(1)
+    }
+  })
+
+// ==================== ask（带引用的问答）====================
+program
+  .command('ask <question>')
+  .description('问一句：路由 → 取证据 → 判定 → 组句 → 校验，每条结论都挂原话')
+  .option('--profile <name>', '出网档位：balanced（默认）| offline | cloud', 'balanced')
+  .option('--thread <id>', '线程 id：让"那后来呢"接上上一轮')
+  .option('--fresh', '不复用上次的阶段产物，全部重算')
+  .option('--json', '输出 JSON 格式')
+  .action(async (question: string, opts) => {
+    const { execFile } = await import('child_process')
+    const { promisify } = await import('util')
+    const execFileAsync = promisify(execFile)
+    const script = join(resolvePackageRoot(), 'scripts', 'ask.py')
+
+    const args = [script, String(question), '--profile', String(opts.profile)]
+    if (opts.thread) args.push('--thread', String(opts.thread))
+    if (opts.fresh) args.push('--fresh')
+    if (opts.json) args.push('--json')
+
+    try {
+      const { stdout } = await execFileAsync(getPythonCommand(), args, {
+        timeout: 600_000,
+        maxBuffer: 10 * 1024 * 1024,
+        env: createPythonProcessEnv({}),
+      })
+      console.log(stdout.trimEnd())
+    } catch (e: any) {
+      // 与 ask.py 自己的契约一致：读不出来就说读不出来，不编一个空答案。
+      if (opts.json) {
+        console.log(JSON.stringify({
+          success: false,
+          code: 'ASK_FAILED',
+          error: '问答不可用，请先运行 weflow-cli check --report 检查配置与依赖',
+        }))
+        process.exit(1)
+      }
+      console.error(chalk.red(`\n${safeSubprocessError(e, '问答失败')}`))
       process.exit(1)
     }
   })
@@ -9523,7 +10272,7 @@ program
         assistant: {
           engine,
           localInference: ['ollama', 'lmstudio'].includes(engine),
-          aiConfigured: ['ollama', 'lmstudio'].includes(engine) || !!configService.get('deepseekApiKey'),
+          aiConfigured: ['ollama', 'lmstudio'].includes(engine) || !!resolveAiKey(),
           messageChannelLoggedIn: !!configService.get('wechatOcToken'),
           daemonRunning: daemonAlive,
         },
@@ -9837,7 +10586,7 @@ program
 
     // 7. Assistant (第二大脑)
     console.log(chalk.white('\n第二大脑 Agent:'))
-    const aiKey = configService.get('deepseekApiKey')
+    const aiKey = resolveAiKey()
     const aiBase = configService.get('aiBaseUrl')
     const engine = String(configService.get('aiEngine') || 'deepseek')
     if (['ollama', 'lmstudio'].includes(engine)) {
