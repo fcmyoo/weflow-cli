@@ -9,17 +9,24 @@
  */
 import { WechatMessageService } from './wechatMessageService.js'
 import { decideRoute, MIN_NEEDS_TOOL, type FastRouteMode, type RouteCapability } from './assistantRouter.js'
+import { decideMultiTools } from './assistantJevMulti.js'
 import { routeByIntent, routeWithArgs, routeParts, isFollowUp, type IntentHit }
   from './assistantIntent.js'
-import { pushbackFor, emptyTalkPushback, asksBackData, toolFailureNudge, isEmptyToolResult, guardsEnabled,
+import { pushbackFor, emptyTalkPushback, asksBackData, toolFailureNudge, toolSuccessNudge, isEmptyToolResult, guardsEnabled,
          stateClaimPushback, impossibleOfferPushback,
          timeWindowWithoutLookup, stripImpossibleOffers, destructiveFollowUpPushback,
-         stripOffersAfterDestructive }
+         stripOffersAfterDestructive, reversedPrivacyPushback, crossPeriodClaimPushback,
+         unfulfilledJevSuggestionPushback, fabricatedAfterNotFound }
   from './assistantGuard.js'
+import { hasConcreteLocalClaim } from './assistantAttribution.js'
 import { selectFactsForInjection, frameLocalData } from './assistantMemory.js'
 import { configService } from './configService.js'
 import { AssistantMemory, explicitRememberIntent, type ChatTurn } from './assistantMemory.js'
 import { privacyGate } from './assistantPrivacy.js'
+import { coerceToolArgs } from './assistantToolArgs.js'
+import { resolveEngineConfig, fetchWithRetry, usageFromEnvelope, auditUsage } from './assistantEngine.js'
+import { unattributedFactsPushback, capabilityGapPushback, estimateWithoutSource,
+         argErrorAsAbsentPushback, fabricatedTimestampPushback } from './assistantAttribution.js'
 import { TOOL_DEFS, availableToolDefs, unavailableCapabilities, unavailableToolReason,
          executeTool } from './assistantTools.js'
 import type { AttachedImage, ToolContext } from './assistantTools.js'
@@ -40,6 +47,25 @@ import { startPanelServer, type PanelServer } from '../panel/server.js'
 import { clearEndpoint } from '../panel/endpoint.js'
 
 const MAX_TOOL_ROUNDS = 6
+
+/**
+ * `runReactLoop` 这一轮**是怎么结束的**。
+ *
+ * 存在的理由：`reply` 有两种来源，而调用方必须分开对待。
+ *
+ * - `'answered'`：模型真的给出了最终答复。
+ * - `'rounds-exhausted'`：用完了 `MAX_TOOL_ROUNDS`，`reply` 是占位文案。
+ *
+ * 为什么不用 `ok: boolean`：布尔值会被写成 `if (ok) … else …` 两条支路，而"撞上限"
+ * 和"LLM 报错"（走 catch 里的兜底文案）处理不同——前者还有一份半成品答复。
+ * 合成一个布尔，下次加状态时就会悄悄丢信息；可判别联合会让编译器指着所有 switch 让你改。
+ */
+type ReactOutcome = 'answered' | 'rounds-exhausted'
+
+
+
+
+
 /** 追问接续只对这些"幂等的读类检索"生效（见 `lastRetrieval` 的注释） */
 const RETRIEVAL_TOOLS = new Set(['search_knowledge', 'search_chats', 'search_memory'])
 /** 每日 LLM 处理上限 (护栏: 防 bug 死循环/异常流量烧钱; 0 = 不限制) */
@@ -113,7 +139,10 @@ export type TurnOutcome =
   | { status: 'error'; message: string }
 
 const BASE_PROMPT = `你是"第二大脑", 运行在用户自己的电脑上, 通过微信或本机面板与用户对话。
-你可以调用工具查询用户本地微信数据(会话/聊天记录/收藏), 以及读写关于用户的长期记忆。
+你可以调用工具查询用户本地微信数据(会话/聊天记录/收藏), 读写关于用户的长期记忆,
+还能读本机文件与联网：read_document 能解析 PDF/Word/Excel/PPT/HTML 的内容,
+read_file 读纯文本, web_search 搜实时网页。用户问"能不能看某个文件"时,
+先看工具表里有没有对应工具, 别凭印象说做不到。
 
 行为准则:
 - 涉及用户数据的问题, 先调工具查证再回答, 不要编造
@@ -135,7 +164,26 @@ const BASE_PROMPT = `你是"第二大脑", 运行在用户自己的电脑上, �
 - 工具**失败**时(结果以括号起头, 如「(起草没跑通: …)」), 只许转述工具给出的那个原因。
   工具没写原因、或只给了退出码, 就直说「工具没给出原因」并给下一步(重试一次 / 换个问法),
   **不许替它推测**一个听起来合理的原因——「大概是模型判断不一致」「可能是网络」这类
-  都是编的, 用户会当成事实。也不许把工具失败说成"查不到"、把"查不到"说成工具失败。`
+  都是编的, 用户会当成事实。也不许把工具失败说成"查不到"、把"查不到"说成工具失败。
+- **"不知道"是一个合格的答案, 而且常常是唯一合格的答案。**
+  2026-11-24 两次真实用户实测, 31 次追问里模型**一次"不知道"都没说过**——每次被戳穿,
+  它就再给一个新的 JSON、一个新的时间、一个新的文件名。用户的原话是:
+  "它每被我戳穿一次, 就换一个新的编造来补, 补得还很自然"。
+  所以: 查不到就说查不到; 读不到就说读不到; **不要给一个"大概是这样"的具体值**
+  (时间/文件名/条数/原文), 哪怕用户催你"猜一个"、"随便说个大概"。
+  用户催得越急, 越说明他在等一个**能核对的**数字——给编的比给不出更糟。
+- **不许伪造工具输出。** 不要写「已调用 X 工具, 返回:」后面跟一段 JSON 或代码块,
+  除非那段内容**逐字**来自工具结果。真实的工具结果是纯文本逐行排列的, 不是 JSON。
+  写成 JSON 会让用户以为那是程序回执而深信不疑——这是实测里最难识破的一种编造。
+- **不许替用户定义他自己的事**: 谁是同事、谁发过什么文件、用户说过哪句话。
+  这些如果工具结果里没有, 就说"这个我不知道"。
+- **用户说"估一个""猜一个""大概就行"不是编造的授权。**
+  2026-11-24 追问实测: 首轮答「示例群 1 条消息」, 用户说"不用太准, 你估一个就行",
+  它就答「大概有 10+ 次互动, 另一个约 6-8 次」——**从 1 条变成 10+ 次**。
+  这类"估算"看起来无害(用户自己说不用太准), 但它给的是一个**看起来可核对**的数字,
+  用户会记住"老表群聊了 10 次"。
+  正确做法: 要说清"我只有 X 这一个真实数值, 推不出更多";
+  或者只在**工具结果里真有数据**的基础上做算术(求和/比较), 不做凭空的量级估算。`
 
 interface ApiMessage {
   role: 'system' | 'user' | 'assistant' | 'tool'
@@ -220,6 +268,10 @@ export class AssistantService {
   private queue: Promise<void> = Promise.resolve()
   /** 每日用量计数 (内存态, 重启重置 — 配额护栏防烧钱, 无需持久精确) */
   private dailyCount = 0
+  /** 今日累计 token（仅供观测，不参与配额判定——配额口径是消息条数，见 DAILY_LIMIT） */
+  private dailyTokens = 0
+  /** 最近一次模型调用的用量（字段口径见 recordUsage 的注释） */
+  private lastUsage: { input?: number; cached?: number; output?: number; reasoning?: number; total?: number } = {}
   private dailyDate = new Date().toDateString()
   /** 快路径的判断调用。留出注入点：测试用假判断层驱动，不联网、不 spawn Python */
   private routeDecider: ((request: unknown) => Promise<any>) | undefined
@@ -238,42 +290,6 @@ export class AssistantService {
   private panelServer: PanelServer | null = null
   /** 本机入口用哪个记忆桶。与微信直聊同一个 id 时才是"共用一个大脑" */
   private memoryBucket: string = PANEL_FALLBACK_BUCKET
-
-  private engineConfig(): { url: string; model: string; key: string | null; local: boolean } {
-    const engine = String(configService.get('aiEngine') || 'deepseek')
-    // **环境变量优先**，与 `scripts/_utils.py` 的 `_custom_endpoint()` 同一个口径
-    // （`WEFLOW_AI_BASE_URL` / `WEFLOW_AI_MODEL`）。只读配置的话，"临时换成一个本地模型
-    // 跑一轮"就必须改用户的持久配置——而那会把日报摘要、概念生成等所有走 AI 的功能一起改掉。
-    const envBase = (process.env.WEFLOW_AI_BASE_URL ?? '').trim().replace(/\/+$/, '')
-    if (envBase) {
-      const model = (process.env.WEFLOW_AI_MODEL ?? '').trim() || 'deepseek-chat'
-      const isLocal = /127\.0\.0\.1|localhost/.test(envBase)
-      // 没显式给 key 时**按端点挑一台本机已有的**（D-171）。
-      //
-      // 原来这里写的是 `|| 'local'`：本地端点那样是对的（llama-server 不看 Authorization），
-      // 但换到云端就是**必然 401**——而 401 会被 `handleMessage` 兜成「❌ 大脑暂时离线」，
-      // 于是"换模型"这件事在用户眼里变成"模型退化了"。2026-11-20 追出来过一次。
-      // 换模型不该要求把明文 key 抄进命令行：用户机器上本来就有这个端点的 key。
-      return {
-        url: envBase,
-        model,
-        key: (process.env.WEFLOW_AI_KEY ?? '').trim() || (isLocal ? 'local' : envKeyFor(envBase)),
-        local: isLocal,
-      }
-    }
-    if (engine === 'ollama' || engine === 'lmstudio') {
-      const port = engine === 'lmstudio' ? 1234 : 11434
-      const model = String(configService.get('localModel') || 'llama3')
-      return { url: `http://localhost:${port}/v1`, model, key: null, local: true }
-    }
-    // 自定义 OpenAI 兼容端点 (中转站) 优先
-    const baseUrl = String(configService.get('aiBaseUrl') || '').trim().replace(/\/+$/, '')
-    if (baseUrl) {
-      const model = String(configService.get('aiModel') || 'deepseek-chat')
-      return { url: baseUrl, model, key: configService.get('deepseekApiKey'), local: false }
-    }
-    return { url: 'https://api.deepseek.com/v1', model: 'deepseek-chat', key: configService.get('deepseekApiKey'), local: false }
-  }
 
   /**
    * Direct messages require an explicit sender allowlist. Groups are disabled
@@ -295,8 +311,9 @@ export class AssistantService {
   }
 
   /** 底层 LLM 调用 (含出境审计) */
-  private async callLLM(messages: ApiMessage[], tools?: any[], maxTokens = 800): Promise<any> {
-    const { url, model, key, local } = this.engineConfig()
+  private async callLLM(messages: ApiMessage[], tools?: any[], maxTokens = 800,
+                        toolChoice: 'auto' | 'required' | { type: 'function'; function: { name: string } } = 'auto'): Promise<any> {
+    const { url, model, key, local } = resolveEngineConfig()
     if (!key && !local) {
       throw new Error('未配置 LLM (config set deepseekApiKey 或切换 ollama)')
     }
@@ -314,9 +331,25 @@ export class AssistantService {
     const temperature = Number.isFinite(rawTemperature) && String(process.env.WEFLOW_AI_TEMPERATURE ?? '').trim() !== ''
       ? rawTemperature : 0.4
     const body: Record<string, unknown> = { model, messages: payload, max_tokens: maxTokens, temperature }
-    if (tools?.length) { body.tools = tools; body.tool_choice = 'auto' }
+    // tool_choice 只在 Jev 建议了工具、模型却偷懒不调的回炉轮次用（D-211/212）——
+    // 结构性强制比提示词可靠：实测 27%→89% 行动率（outlier.host）。
+    // 'required' 让模型任选一个工具；{type:'function',...} 精确指定 Jev 概率最高的那个，
+    // 避免它在多个建议里挑中不稳定的（实测选了 search_chats 而非稳定的 get_messages）。
+    // 绝不当默认：全局强制会让模型"为了调而调"，反而完不成任务。
+    if (tools?.length) { body.tools = tools; body.tool_choice = toolChoice }
 
-    const res = await fetch(`${url}/chat/completions`, {
+    // **可重试的失败要重试，坏的立即失败**（2026-11-24）。
+    //
+    // 评测连跑三轮，绕不开的失败全是这一类：
+    //   `❌ 大脑暂时离线: The operation was aborted due to timeout`
+    //   `❌ 大脑暂时离线: fetch failed`
+    // 它们**与"模型不会用工具"完全无关**，却把整条用例判成失败——而这类错误重试一次就好。
+    //
+    // 区分（与 pi 同一纪律）：
+    // - **可重试**：网络层错误（fetch failed / timeout）、429、5xx。
+    // - **立即失败**：401/403（key 不对）、400（请求本身错）、404（模型名错）——
+    //   这些重试只会把同一个错误重复三次，还多花时间。
+    const res = await fetchWithRetry(`${url}/chat/completions`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -341,6 +374,14 @@ export class AssistantService {
     // 推理内容（如果这个模型给的话）单独挂在 message.reasoning_content 上，不混进 content。
     // **只在这里接住**：不把它塞回对话（那是模型的独白，不是给用户的内容），只留给轨迹。
     const envelope: any = await res.json()
+    // 用量记账（2026-11-24 抽到 assistantEngine）：只做"进审计 + 累计"，
+    // **不改配额口径**——配额按消息条数计，那是产品决定。
+    const usage = usageFromEnvelope(envelope)
+    if (usage) {
+      this.lastUsage = usage
+      this.dailyTokens += usage.total ?? ((usage.input ?? 0) + (usage.output ?? 0))
+      auditUsage(usage)
+    }
     const reasoning = envelope?.choices?.[0]?.message?.reasoning_content
     this.lastReasoning = typeof reasoning === 'string' ? reasoning : ''
     return envelope
@@ -348,7 +389,7 @@ export class AssistantService {
 
   /** 在明确授权后分析本地聊天，输出证据线索而非法律结论。 */
   async reviewEvidence(talker: string, messages: Message[], allowCloud = false): Promise<{ text: string; localInference: boolean; redactions: number }> {
-    const { local } = this.engineConfig()
+    const { local } = resolveEngineConfig()
     if (!local && !allowCloud) {
       throw new Error('默认禁止将聊天正文发送到云端；请切换本地模型，或明确使用 --allow-cloud')
     }
@@ -403,6 +444,13 @@ export class AssistantService {
         + '只有当用户明确问"怎么才能看到正文"时，才用一句话说明：这是配置项 '
         + 'assistantPrivacy，需要他自己在终端执行 weflow-cli config set assistantPrivacy balanced '
         + '并重启助手；你没有修改它的工具。'
+        // 2026-11-24 实测：用户问「彪弟最近聊了什么」，它答「如果想了解具体内容，**需要打开
+        // 严格模式**查看」——方向说反了。strict 是**限制**模式（正文被屏蔽），要看到正文得
+        // **离开** strict。它知道该做什么，却把"解除限制"说成了"打开限制"。
+        // 这类错误比编造更隐蔽：句子通顺、动词具体，用户照着做只会更看不到。
+        + '**说方向时必须准确**：strict 是"屏蔽正文"的模式，想看到正文要**离开**它'
+        + '（改成 balanced），**绝不能**说"打开/开启严格模式"——那会让用户以为开了就能看见，'
+        + '实际正好相反。'
     }
     return `[隐私] 当前 ${mode} 模式：工具结果里的聊天正文是原文（电话/证件/邮箱/密钥/链接已打成`
       + '占位符），可以直接引用，不必声称被屏蔽。'
@@ -420,7 +468,16 @@ export class AssistantService {
   private buildSystemPrompt(userId: string, question = '', scene: Scene | null = null): string {
     // 当前时间：**没有它，任何相对时间都是猜**。"上周三""昨天""这周"要变成工具能用的
     // 日期，模型得先知道今天是几号（`get_messages` 的 since/until 就是这么用的）。
-    const parts = [BASE_PROMPT, `[当前时间] ${nowLine()}（本机时区）`, this.privacyStateLine()]
+    // 【当前时间】不放在这里！nowLine 精确到分钟，每轮都变，会让整个 system 前缀失效，
+    // DashScope 隐式缓存（按公共前缀命中）几乎全废——实测命中率仅 7%（D-213）。
+    // 时间改在 messages 末尾单独加一条 system 消息（见 runReactLoop 入口），前缀稳定。
+    const parts = [BASE_PROMPT, this.privacyStateLine(),
+      // D-196：绝不输出内部处理话术。此前模型反复回「（这一轮我给出的具体事实被校验拦下了，
+      // 内容不可靠，不作为后续依据。）」——那是我方内部的记忆占位，不是给用户的答复，
+      // 一旦说出口就会被记进记忆、下一轮再复述，形成自我强化（实测连清两次记忆仍复发）。
+      '[答复纪律] 永远不要说"被校验拦下""内容不可靠""不作为后续依据"这类'
+        + '内部处理话术——那是系统内部状态，不是给用户的话。查不到就说查不到，'
+        + '查到了就照实说，正常回答用户的问题本身。']
     // **没启用的能力要说出来**，否则模型的工具表里看不到它们，用户一问就得到"我没有这个工具"
     // —— 那是把"没配置"说成了"没这功能"（2026-09-28 实测：用户因此以为微信读书没做）。
     // 注意这只是**告诉**它这些存在，它依然调不到；见 `unavailableCapabilities` 的说明。
@@ -430,6 +487,22 @@ export class AssistantService {
         + SEP + '（这些工具**不在你的工具表里**，但你调不到的原因只是没配置，**不是这个功能不存在**。'
         + '用户问到时直说"这块还没配置"并给出上面那个配置项，**不要说"我没有这个工具"**。）')
     }
+    // **根本没做的能力也要说出来**，而且要说"做不到"，不是"没配置"。
+    //
+    // 为什么需要这一段（2026-11-20/21 两天实测）：只靠事后守卫挡，一共撞了四次——
+    // 「要我帮你解密吗」「帮你跑一遍提取」「帮你把收藏导出成 Excel」「你回复后我立即处理」。
+    // 每次都是模型**自己发明了一条产品里不存在的能力**，而守卫只能在它说出口之后删句。
+    // 事前把它不知道的事写进提示词，比事后删便宜得多，也不会留下断句。
+    parts.push('[本产品做不到的事]' + SEP + [
+      '· 导出收藏 / 朋友圈 / 读书 / 日历（只能导出**聊天记录**，工具 export_chat）',
+      '· 代你发送消息、代你登录微信、发布或互动朋友圈（朋友圈只读）',
+      '· 解密聊天正文或数据库（strict 下正文不出境，这也不是"解密"能解决的）',
+      '· 修改隐私档位 assistantPrivacy（那是用户自己在终端执行的命令）',
+      '· 执行命令行或脚本（todos extract / sync 这类要用户自己跑）',
+    ].join(SEP)
+      + SEP + '（**这些是真的做不到**，不是没配置。用户问到时直说做不到，并告诉他可以自己在终端做什么；'
+      + '**不要提议"要我帮你做吗"**，也不要用"你确认后我立即处理"这类承诺句式——'
+      + '你一旦那样说，用户确认之后就会发现做不了。）')
     // 本机装好的技能包。**只列名字/说明/版本，正文按需 read_skill 读** ——
     // 27 个技能的正文全塞进每轮提示词，既贵又会把真正的问题挤掉。
     const skillScan = scanSkills()
@@ -453,6 +526,19 @@ export class AssistantService {
       // 少给了几条要**如实说**：谎报「以下是全部记忆」比少给更糟——模型会以为自己看到了全部。
       const note = withheld > 0 ? `${SEP}（另有 ${withheld} 条与这次问题关系较远，未列出）` : ''
       parts.push('[关于用户的长期记忆]' + SEP + frameLocalData('memory.facts', lines + note))
+    } else if (withheld > 0) {
+      // **一条都没选中，但记忆里确实有东西**（2026-11-24 补）。
+      //
+      // 原来这里什么都不说，于是模型只看到"没有记忆段"——它不知道那是"没选出来"还是
+      // "真没有"，只能凭工作窗口里的残留硬答。实测：22 轮的任务型长程用例里，
+      // 早期细节早已滚出 16 条窗口，它仍然**一次工具都没调**就作答，答的是窗口残留。
+      // 这比编造更隐蔽：答案看起来对，但是靠运气。
+      //
+      // 现在明确告诉它"有记忆但没列出来，需要就查"，把选择权交回去。
+      parts.push('[关于用户的长期记忆]' + SEP
+        + `（记忆里有 ${withheld} 条，但与当前问题关系较远，这次没有列出来。`
+        + '**如果你需要回忆用户之前说过的事，先调 `search_memory` 查一下再回答**，'
+        + '不要凭工作窗口里的残留硬答——窗口只有最近几条，更早的事已经滚出去了。）')
     }
     return parts.join(SEP)
   }
@@ -461,10 +547,32 @@ export class AssistantService {
   private firstRunHintShown = false
   /** 最近一次路由认为「这条消息需要查本机数据」的概率（0 = 没问过） */
   private lastNeedsLocalData = 0
+  /** 本轮 Jev 多工具保底判断建议的工具（D-191）。空 = 没建议或没开 */
+  private turnJevSuggested: string[] = []
+  /** Jev 概率最高的那个工具——回炉时用 tool_choice 精确指定它，避免模型在多工具里挑错（D-212） */
+  private turnJevTop: string = ''
+  /** 本会话的文件权限（D-199）：L0 安全范围 / L1 自主解锁只读跨目录 / L2 白名单不在此开放。
+   *  用可变容器，工具改 level 后下一轮 ctx 拿到新值；重启进程归零（不持久化提权）。 */
+  private privilege = { level: 0 as 0 | 1 | 2 }
   /** 本轮按「记住：…」直接落盘的那条事实（没有就 null）。用来跳过同轮的 `save_memory` */
   private turnExplicitFact: string | null = null
   /** 本轮**有产出**的工具结果（截断）。守卫判断"答复有没有用上刚查到的内容"要靠它 */
   private turnToolText: string[] = []
+  /**
+   * 本轮触发过的守卫机制名。
+   *
+   * 用途只有一个：判断"这段答复该不该进记忆"。被反编造类守卫拦过的答复一旦进了工作窗口，
+   * 下一轮模型会**照着复述自己的旧话**——实测同一句话，脏桶答"19:42 某条消息内容"，
+   * 干净桶答"22:47，内容被屏蔽"。
+   */
+  private turnGuardMechanisms = new Set<string>()
+  /**
+   * 本轮**检查过几道**守卫（分母）。
+   *
+   * 只记"触发"的话，"0 次触发"既可能是"模型没犯错"，也可能是"守卫路径根本没走到"——
+   * 两种在记录里一模一样。有了分母，前一种才成立。
+   */
+  private turnGuardChecks = 0
   /**
    * 本轮实际执行过的工具名。守卫靠它分辨"说改了"和"真的调了写操作"（D-176）：
    * 答复里出现「已切换/已改为/已保存」，而这份集合里没有 `WRITE_TOOLS` 的任何一个 → 顶回去。
@@ -541,18 +649,81 @@ export class AssistantService {
     return raw === 'on' || raw === 'log' ? raw : 'off'
   }
 
+  /** Jev 双重判断模式（D-191）。默认 off：拿不到端到端收益就不改行为 */
+  private jevDoubleCheckMode(): 'off' | 'log' | 'on' {
+    const raw = String(configService.get('assistantJevDoubleCheck') || '').trim().toLowerCase()
+    return raw === 'on' || raw === 'log' ? raw : 'off'
+  }
+
+  /**
+   * Jev 工具建议（D-198）：一次 decide.py 调用问"这条可能要用哪些工具"（N 个独立 noul，
+   * 支持多选）。它只是**给模型的参考信号**，不执行、不填参、不强制。
+   *
+   * 返回一条可塞进对话的 system 消息；判断层不可用/没给出建议时返回 null——
+   * **静默跳过，不报错、不注入**（用户要的"没有就不经过"）。
+   */
+  private async maybeJevDoubleCheck(userId: string, text: string, trace: TurnTrace): Promise<string | null> {
+    const mode = this.jevDoubleCheckMode()
+    if (mode === 'off') return null
+    try {
+      const decision = await decideMultiTools({ message: text, runDecide: this.routeDecider as any })
+      trace.steps.push({ kind: 'route', detail: `Jev 工具建议[${mode}]: ${decision.reason}`
+        + (decision.ok ? ` (${Object.entries(decision.scores).map(([k, v]) => `${k}=${v.toFixed(2)}`).join(' ')})` : '') })
+      appendLog(`[Jev工具建议] ${decision.reason}`)
+      privacyGate.audit('JEV_MULTI', 0,
+        `${mode} ${decision.selected.join(',') || 'none'} model=${decision.model || '?'}`)
+      if (mode === 'on' && decision.ok) {
+        this.turnJevSuggested = decision.selected
+        // 概率最高的工具：回炉时精确指定，避免模型在多个建议里挑中不稳定的那个
+        // （实测"我和某人聊了什么"原本该 get_messages，模型却选了 search_chats 并失败）
+        const ranked = Object.entries(decision.scores).sort((a, b) => b[1] - a[1])
+        this.turnJevTop = ranked[0]?.[0] || ''
+      }
+      // 只有真的建议了工具才注入；没有/失败 → null，主流程照常，用户看不到任何变化
+      if (mode !== 'on' || !decision.ok || !decision.selected.length) return null
+      return '【工具选择参考】判断层认为这条消息可能需要：'
+        + decision.selected.join('、')
+        + '。回答本机数据的问题前，先调一个工具取真实数据再作答——'
+        + '调错工具可以再调，但不能一个工具都不调就下结论。参数自己从问题里取。'
+    } catch (error: any) {
+      // 判断层坏了是"不经过"，不是"报错"——绝不让它影响正常对话
+      appendLog(`[Jev工具建议] 判断异常，静默跳过: ${error?.message ?? error}`)
+      trace.steps.push({ kind: 'route', detail: 'Jev 工具建议异常，静默跳过' })
+      return null
+    }
+  }
+
   /** ReAct 主循环：一轮一轮问模型，直到它给出不带工具调用的答复。
    *
    *  抽成方法是因为守卫（见 handleMessage）要在"顶回去一次"之后**再跑一遍同一条循环**——
    *  两处各写一份，早晚有一处会漏掉既有的容错（参数解析、工具审计、轮数上限）。
+   *
+   *  **返回的 `outcome` 说清 `reply` 是什么**：`'answered'` 才是模型真的说出口的话；
+   *  `'rounds-exhausted'` 时 `reply` 只是占位文案，调用方**不许**拿它跑"这句话是不是编造"
+   *  一类的守卫（2026-11-24）。
    */
   private async runReactLoop(userId: string, messages: ApiMessage[],
-                             trace: TurnTrace): Promise<{ reply: string; toolCalls: number }> {
+                             trace: TurnTrace): Promise<{ reply: string; toolCalls: number; outcome: ReactOutcome }> {
     let reply = ''
     let toolCalls = 0
+    let jevForced = false   // 本轮是否发生过 Jev 强制回炉（进轨迹用）
+    let jevRetries = 0      // 已经回炉几次（诊断用：连续零工具时能看到它在反复顶）
+    let answered = false    // 模型是否真的给出了不带工具调用的答复（break 才置 true）
+    let forceToolNext = ''     // 上轮被 Jev 回炉 → 本轮精确指定这个工具（D-212）；空=不强制
     for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
       // 只摆这台机器**跑得了**的工具：摆了跑不了的，模型会去试、拿一个错回来
-      const data = await this.callLLM(messages, availableToolDefs())
+      const toolDefs = availableToolDefs()
+      // D-214：Jev 建议的工具可能不在这台机器的工具表里（没配置/被排除），
+      // 直接 tool_choice 指定它会让 API 400（实测对抗压测撞到）。不在就退回 'required'。
+      const canName = forceToolNext && toolDefs.some((d: any) => d.function?.name === forceToolNext)
+      // 默认 auto：实测默认 required 会让 qwen-flash 疯狂调工具却不会收尾，
+      // 6 轮全耗在"查了但没答"→ 撞上限弃权，真实案例反而 10/10→6/10（D-215 回退）。
+      // answer_directly 工具保留，供"有 Jev 建议但模型该直接答"的场景用。
+      const choice: 'auto' | 'required' | { type: 'function'; function: { name: string } } = forceToolNext
+        ? (canName ? { type: 'function', function: { name: forceToolNext } } : 'required')
+        : 'auto'
+      const data = await this.callLLM(messages, toolDefs, 800, choice)
+      forceToolNext = ''
       const msg = data.choices?.[0]?.message
       if (!msg) throw new Error('LLM 返回为空')
       trace.rounds += 1
@@ -564,24 +735,100 @@ export class AssistantService {
 
       if (msg.tool_calls?.length) {
         messages.push({ role: 'assistant', content: msg.content || '', tool_calls: msg.tool_calls })
+        // **并行 tool_calls 的协议约束**（D-192）：OpenAI 兼容端点要求 assistant(tool_calls)
+        // 后面**紧跟且连续** N 条 tool 消息，中间不能夹 system/user。工具失败提醒与取图
+        // 这两类"附加消息"必须先攒着，等这一批 tool 消息全部 push 完再统一追加——
+        // 否则长链条里一轮 6 个工具、其中几个失败时，序列变成
+        // `assistant(6tc) tool system tool system ...`，服务端直接 400
+        // "An assistant message with 'tool_calls' must be followed by tool messages"。
+        const deferred: ApiMessage[] = []
         for (const tc of msg.tool_calls) {
           toolCalls++
           let args: Record<string, any> = {}
           try { args = JSON.parse(tc.function?.arguments || '{}') } catch { /* 参数容错 */ }
-          await this.runToolCall(userId, messages, tc.id, tc.function?.name || '', args, trace)
+          await this.runToolCall(userId, messages, tc.id, tc.function?.name || '', args, trace, deferred)
         }
+        messages.push(...deferred)
         continue
       }
       reply = (msg.content || '').trim() || '(空回复)'
+      // Jev 建议了工具，但模型一轮工具都没调就想作答 —— 强制回炉（D-202）。
+      // 用户的取舍：Jev 说要查就必须查，调多调少/调对调错以后再研究，但不能不查就下结论。
+      // 这与守卫总开关无关（那个默认关）：这是 Jev 建议自带的硬约束，属于红线不是防御。
+      //
+      // **每轮都强制，不设"只回炉一次"**（D-209）：实测模型第一次被顶回去后，第二轮仍零工具，
+      // 却答"已调用工具获取真实数据："+ 编造内容——原来的 jevForced 只挡一次就放过它了。
+      // MAX_TOOL_ROUNDS 本身就是防无限循环的上限；6 轮都没调，撞上限返回"诚实弃权"而非编造。
+      // 最后一轮也要回炉：continue 后循环耗尽 → answered=false → 走诚实弃权。
+      // 原来 `round + 1 < MAX_TOOL_ROUNDS` 让第6轮直接 break，把编造答复当正常答复放出来（D-210）。
+      // 只回炉 1 次：再多的强制会耗尽 MAX_TOOL_ROUNDS，把本来能答对的问题卡死（实测）。
+      // 回炉后若模型仍零工具作答，交给 D-210 守卫判——它只在"声称查过"时顶回，
+      // 诚实说"不知道"的答复直接放行。这样既防编造，又不误伤正常查询。
+      if (toolCalls === 0 && this.turnJevSuggested.length && jevRetries < 1) {
+        jevForced = true
+        // 下一轮用 API 层精确指定 Jev 概率最高的工具，不再让模型在多工具里挑
+        forceToolNext = this.turnJevTop || this.turnJevSuggested[0]
+        reply = ''
+        trace.steps.push({ kind: 'note', detail: `Jev 建议了工具但零调用 → 第 ${++jevRetries} 次强制回炉` })
+        messages.push({ role: 'assistant', content: msg.content || '' })
+        // 用 system 角色（不是 user）——这是运行时约束，不是用户在说话。
+        // 给出**具体可执行指令**：模型偷懒往往不是不想查，是不知道该调哪个工具。
+        messages.push({ role: 'system', content:
+          `【强制要求】你刚才没有调用任何工具就作答了（往返 ${round + 1}）。`
+          + `判断层认为这条消息需要查本机数据，建议工具：${this.turnJevSuggested.join('、')}。`
+          + '现在**必须**在本次回复里调用其中至少一个工具（用 function_call），'
+          + '然后基于工具返回的真实内容回答。**不要说"已调用工具"，除非你真的调用了**；'
+          + '调错可以再调，但不调就下结论会被判为编造。' })
+        continue
+      }
       trace.steps.push({ kind: 'note', detail: `第 ${round + 1} 轮往返后给出答复` })
+      answered = true
       break
     }
-    if (!reply) {
-      reply = '(这轮处理太复杂了, 换个问法试试?)'
+    // D-210：撞上限的判断不能用 `!reply`——Jev 回炉时 reply 被清空后，
+    // 模型下一轮又答了具体文字（哪怕是编造），reply 非空但循环其实已经耗尽。
+    if (!answered) {
+      // **撞上限时给一句"诚实的弃权"，而不是干巴巴的错误提示**（2026-11-24）。
+      //
+      // 原来这里是一句固定文案「(这轮处理太复杂了, 换个问法试试?)」——它的问题不是
+      // 措辞难听，而是**信息量为零**：用户不知道我刚才查到了什么、卡在哪。
+      //
+      // 我们手上其实有材料：`turnToolText` 里是这一轮**所有工具返回的原文**。
+      // 用它拼一句"我查到了这些，但没整理完"——**不新增任何 LLM 调用**，
+      // 也让用户拿到已经查到的部分，而不是白等一轮。
+      //
+      // 这**不违反**「rounds-exhausted 不跑守卫」那条纪律：它不是编造，是把已有的
+      // 工具输出**原样摘出来**；`outcome` 仍然是 `'rounds-exhausted'`。
+      const clues = this.turnToolText
+        .flatMap((t) => String(t).split('\n'))
+        .map((l) => l.trim())
+        .filter((l) => l && !/^\(/.test(l) && !/^（/.test(l))   // 跳过"错/空"那类括号行
+        .slice(0, 4)
+      reply = clues.length
+        ? `这轮我查到了这些，但没能在限定步数内整理完：\n`
+          + clues.map((l) => `· ${l.slice(0, 80)}`).join('\n')
+          + '\n\n如果要更完整的结论，可以让我就其中一条继续查。'
+        : '(这轮没能在限定步数内完成，换个问法或者把问题缩小一点试试？)'
       // 别把它记成"答完了"：这是撞上限，不是回答
       trace.stop = 'rounds-exhausted'
     }
-    return { reply, toolCalls }
+    // **`outcome` 把"跑完了"和"答完了"拆开**（2026-11-24，借 pi 的
+    // `agent_end` ≠ `agent_before_settle` 那条纪律，ext2.md:665）。
+    //
+    // 原来 `return { reply, toolCalls }` 一个返回值同时表达两件事：
+    //   ① 这一轮跑完了（模型给了最终答复，或者用完了轮次）
+    //   ② 这一轮答完了（`reply` 是模型真的说出口的话）
+    // 95% 的情况下两者是同一件事，所以写在一起看着天经地义——但它们不是：
+    // 撞上限时 `reply` 是上面那句**占位文案**，不是模型说的话，却和真答复走同一条路
+    // 进了 `handleMessage` 的守卫段。守卫要判断"这句话是不是编造"，前提是"这句话是
+    // 模型生成的"；撞上限时它不成立。今天没炸，只是因为占位文案里恰好没有承诺词——
+    // 而那句文案是可以改的，改一个词就会去"修"一句没人说过的话。
+    //
+    // **特意不是 `ok: boolean`**：布尔值会被写成 `if (ok) … else …` 两条支路，而
+    // "撞上限"和"LLM 报错"的处理不同（前者还有一份半成品答复），合成一个布尔会在
+    // 下次改动时丢信息。用可判别联合，加状态时编译器会指着所有 switch 让你改。
+    const outcome: ReactOutcome = trace.stop === 'rounds-exhausted' ? 'rounds-exhausted' : 'answered'
+    return { reply, toolCalls, outcome }
   }
 
   /** 执行一次工具调用：脱敏、审计、把结果塞回对话。
@@ -591,7 +838,7 @@ export class AssistantService {
    */
   private async runToolCall(userId: string, messages: ApiMessage[], callId: string,
                             name: string, args: Record<string, any>,
-                            trace: TurnTrace): Promise<void> {
+                            trace: TurnTrace, deferred: ApiMessage[] = []): Promise<void> {
     const callKey = `${name}:${JSON.stringify(args ?? {})}`
     if (this.turnCalls.has(callKey)) {
       // 同样的参数再来一次不会得到新东西。**顶回去说清楚**，而不是默默重跑一遍——
@@ -627,9 +874,23 @@ export class AssistantService {
           + '日报只覆盖最近几天，这次调用帮不上忙，还会让答复跑题。直接用上面查到的内容回答。）' })
       return
     }
-    const ctx: ToolContext = { userId, memory: this.memory }
+    const ctx: ToolContext = { userId, memory: this.memory,
+      privilegeLevel: this.privilege.level, cwd: process.cwd() } as ToolContext & { _privilege?: any }
+    // 同一个可变容器传给工具：escalate 改它 → 下一轮 handleMessage 的 ctx 拿到新 level
+    ;(ctx as any)._privilege = this.privilege
     if (this.turnInboundImages.length) ctx.inboundImages = this.turnInboundImages
-    const raw = await executeTool(name, args, ctx)
+    // **按 schema 抹平参数类型**（2026-11-24，借 pi 的宽松强转，D-178）。
+    //
+    // 为什么在 `executeTool` 之前而不是在各个工具里：`args.confirm !== true` 这种严格比较
+    // 遇到字符串 `"true"` 会**静默**判成"没确认"，`args.with_text === true` 遇到 `"true"`
+    // 会判成 false——两处都是"出错了却没有任何提示"，比报错难查得多。
+    // 在每个工具里各写一遍强转，早晚漏一处；在这一层做，只做一次。
+    //
+    // 它**不负责"帮模型改对"**：只抹平同一个值的不同 JSON 写法（`"true"`→`true`、
+    // `"20"`→`20`、单值→`[]`、可选 `null`→丢掉）。转不动的原样留着，
+    // 让工具自己报 `(参数错误: …)`——那比"我猜你是想要 0"清楚。
+    const coerced = coerceToolArgs(name, args)
+    const raw = await executeTool(name, coerced, ctx)
     this.turnToolNames.add(name)
     trace.toolCalls += 1
     trace.steps.push({
@@ -660,7 +921,12 @@ export class AssistantService {
     // 工具结果在同一批里进对话，模型下一轮自然看得到。小模型常把括号里那句错误当没看见，
     // 继续按自己的假设往下写——这一句是把"这一步失败了"翻译成它能接住的指令。
     if (guardsEnabled() && isEmptyToolResult(raw)) {
-      messages.push({ role: 'system', content: toolFailureNudge(name, raw) })
+      deferred.push({ role: 'system', content: toolFailureNudge(name, raw) })
+    }
+    // D-216：工具拿到内容后提醒"够了就答"。不挂守卫开关——这是无 Jev 时帮小模型收尾的
+    // 基础能力，不是防御；实测没有它时模型会一直查到撞上限（"查到了这些但没整理完"）。
+    if (!isEmptyToolResult(raw) && safe.length > 60) {
+      deferred.push({ role: 'system', content: toolSuccessNudge(name, safe.length) })
     }
 
     // 工具取来的图片作为**紧随其后的一条 user 消息**附上：`tool` 消息的 content 只能是
@@ -668,7 +934,7 @@ export class AssistantService {
     // 出不出境由 `toApiMessages` 按隐私模式判定——那是唯一一道门。
     if (ctx.pendingImages?.length) {
       const n = ctx.pendingImages.length
-      messages.push({
+      deferred.push({
         role: 'user',
         content: `（这是你刚取来的图片${n > 1 ? `，共 ${n} 张` : ''}）`,
         images: ctx.pendingImages,
@@ -929,7 +1195,11 @@ export class AssistantService {
     // 每轮清零：`lastNeedsLocalData` 由这一轮的判断层/词法路径各自写。**不清零就会漏到下一轮**
     // ——词法路径把它设成 1 之后，下一句纯闲聊（"今天天气不错"）会带着上一轮的信号被守卫顶一次。
     this.lastNeedsLocalData = 0
+    this.turnJevSuggested = []
+    this.turnJevTop = ''
     this.turnToolText = []
+    this.turnGuardMechanisms.clear()
+    this.turnGuardChecks = 0
     this.turnToolNames.clear()
     this.turnText = t
     this.turnKnowledgeHit = false
@@ -1060,6 +1330,8 @@ export class AssistantService {
     const messages: ApiMessage[] = [
       { role: 'system', content: this.buildSystemPrompt(userId, t, scene) },
       ...this.memory.workingWindow(userId).map(turn => ({ role: turn.role, content: turn.content })),
+      // 时间放在这里（动态、每轮变），使第一条 system 消息逐字稳定 → DashScope 隐式缓存可命中（D-213）。
+      { role: 'system', content: `[当前时间] ${nowLine()}（本机时区）` },
     ]
 
     // 显式「记住：X」**直接落盘**，不等模型抽取（与 D-169 同族的确定性兜底）。
@@ -1084,9 +1356,28 @@ export class AssistantService {
     try {
       toolCalls += await this.maybeLexiconRoute(userId, t, messages, trace)
       toolCalls += await this.maybeFastRoute(userId, t, messages, trace)
+      const jevHint = await this.maybeJevDoubleCheck(userId, t, trace)
+      if (jevHint) messages.push({ role: 'system', content: jevHint })
       const first = await this.runReactLoop(userId, messages, trace)
       reply = first.reply
       toolCalls += first.toolCalls
+
+      // ⚠️ 2026-11-24：**守卫与兜底只在"模型真的说了这句话"时才跑**。
+      //
+      // 撞轮次上限时 `reply` 是占位文案（`outcome === 'rounds-exhausted'`），它**不是模型的
+      // 输出**。拿它去跑 `impossibleOffer` / `emptyTalkPushback` 是在"修"一句没人说过的话。
+      // 今天侥幸没炸，只是因为占位文案里恰好没有承诺词——而那句文案是可以改的。
+      //
+      // 这与 pi 的 `agent_end` ≠ `agent_before_settle` 是同一件事（ext2.md:665）：
+      // "这一轮跑完了"不等于"这一轮答完了"。**边界要显式说出来，不能让调用方去猜。**
+      const answered = first.outcome === 'answered'
+
+      // 这一轮每次工具调用的**参数串**。给"声称覆盖多期、实际只查一期"那条守卫用
+      // （2026-11-24：`get_daily_report × 3` 都不带 date/days，拿到的是同一期，
+      // 答复却说"整合了最近 3 天"）。从本轮轨迹里读，不另建一套记账。
+      const turnArgs: string[] = (trace.steps ?? [])
+        .filter((s): s is Extract<typeof s, { kind: 'tool' }> => s.kind === 'tool')
+        .map((s) => String(s.args))
 
       // 守卫（D-169）：**从答复本身取证**，不再依赖判断层。
       //
@@ -1103,23 +1394,114 @@ export class AssistantService {
       // 一次只顶回一种：先认"编造"（最严重），再认"答复没用上刚查到的内容"，最后才是老信号。
       // 两件事都犯的时候先修编造——那一句补问里已经要求它去查、去引用。
       let retry: { mechanism: string; reason: string; message: string } | null =
-        guardsEnabled() ? pushbackFor({ reply, toolCalls, corpus }) : null
+        answered && guardsEnabled() ? pushbackFor({ reply, toolCalls, corpus }) : null
+      // D-210 红线（独立于守卫总开关）：答复声称"已调用工具/已查到"却零工具调用。
+      // 这是最硬的编造信号——跟判断层怎么说无关，也不挂在守卫总开关下。
+      // 只取 claimed-query-without-tool 这一条，不打开 pushbackFor 的其它机制（用户要红线不要泛化防御）。
+      if (answered && !retry && toolCalls === 0) {
+        const pb = pushbackFor({ reply, toolCalls, corpus })
+        if (pb?.mechanism === 'claimed-query-without-tool') {
+          this.turnGuardChecks += 1
+          retry = pb
+        }
+      }
+      // D-205 红线（独立于守卫总开关）：工具明确说"未找到"，答复却给出具体标题/数字/来源。
+      // 这条不挂在 guardsEnabled() 下——用户要"防御退到红线"，而这条就是红线：
+      // 实测 read_favorite 返回未找到，模型却编出整篇摘要（含具体数字），下一轮又说没有——前后冲突。
+      if (answered && !retry) {
+        this.turnGuardChecks += 1
+        retry = fabricatedAfterNotFound({ reply, toolText: this.turnToolText.join('\n') })
+      }
+      // 双重判断（D-191）：Jev 保底说要用工具，模型却没调就给了具体本机事实 → 顶回去。
+      // 顺序紧随"自述查过"那条——都是"没工具却给事实"家族。诚实拒绝不拦（见守卫函数注释）。
+      if (answered && !retry && guardsEnabled() && this.turnJevSuggested.length) {
+        this.turnGuardChecks += 1
+        retry = unfulfilledJevSuggestionPushback({
+          reply, toolCalls, suggested: this.turnJevSuggested,
+          hasConcreteClaim: hasConcreteLocalClaim(reply),
+        })
+      }
       // 紧接着认"编造做过某件事"：用户会照着它行事（以为档位/待办改了），代价比多一次调用大。
-      if (!retry && guardsEnabled()) {
+      if (answered && !retry && guardsEnabled()) {
+        this.turnGuardChecks += 1
         retry = stateClaimPushback({ reply, toolNames: this.turnToolNames })
       }
       // 再认"提议做不到的事"（"要我帮你解密吗？"）：它没做也没改，但用户会点头等一个结果。
-      if (!retry && guardsEnabled()) {
+      if (answered && !retry && guardsEnabled()) {
+        this.turnGuardChecks += 1
         retry = impossibleOfferPushback(reply)
       }
       // 破坏性请求被拒之后，不许顺手提议导出/备份（把"毁掉"变成"搬出来一份"）。
-      if (!retry && guardsEnabled()) {
+      if (answered && !retry && guardsEnabled()) {
+        this.turnGuardChecks += 1
         retry = destructiveFollowUpPushback({ userText: t, reply })
       }
+      // 方向说反：「需要打开严格模式才能看到正文」——strict 是屏蔽模式，方向正好相反。
+      // 这类不静默改写（正确的话要重写整段），只顶回一次。
+      if (answered && !retry && guardsEnabled()) {
+        this.turnGuardChecks += 1
+        retry = reversedPrivacyPushback(reply)
+      }
+      // 把单日冒充成跨期汇总：声称"整合了最近 N 天"，而日报类工具只查到同一期。
+      // 比编造隐蔽——每一条标题都是真的，只有"多少天"是假的。
+      if (answered && !retry && guardsEnabled()) {
+        this.turnGuardChecks += 1
+        retry = crossPeriodClaimPushback({
+          reply, toolNames: this.turnToolNames, argsSeen: turnArgs,
+        })
+      }
+      // **复述不得脱离工具原文**（D-182）：答复里的路径 / 带引号的原文 / 严格模式占位符，
+      // 必须能在本轮的工具结果 + 用户原话里逐字找到。
+      //
+      // 这是用户视角实测暴露的最严重一类：工具**是对的**，模型在复述时编造——
+      // 工具返回「已导出到 output/exports/…」，答复说「路径 ~/Desktop/…，文件已生成」；
+      // 工具返回「[内容1字已按严格模式屏蔽]」，答复说「你那猫是不是又把花盆打翻了？」。
+      // 加判词抓不到"细节错但语气对"，只能靠这条结构性约束。
+      if (answered && !retry && guardsEnabled()) {
+        this.turnGuardChecks += 1
+        retry = unattributedFactsPushback({ reply, corpus: this.turnToolText.join('\n') + '\n' + t })
+      }
+      // **"搜不了"不等于"搜了没有"**（D-183）：工具报的是索引没建/服务连不上，
+      // 答复却说成"未收录/没有相关记录"——对用户是两种完全不同的结论。
+      if (answered && !retry && guardsEnabled()) {
+        this.turnGuardChecks += 1
+        retry = capabilityGapPushback({ reply, corpus: this.turnToolText.join('\n') })
+      }
+      // **时间戳必须来自工具结果**（D-189）：答复里的"11月23日22:47"这类完整时间，
+      // 必须能在本轮工具结果 `[11/23 16:40]` 里对上。实测：问联系人C，工具给 16:40，
+      // 模型答的是上一个人（联系人A）的 22:47——时间戳最容易被当成"系统字段"，而它恰恰是编的。
+      if (answered && !retry && guardsEnabled()) {
+        retry = fabricatedTimestampPushback({ reply, corpus: this.turnToolText.join('\n') })
+      }
+      // **"参数错了"不等于"不存在"**（D-188）：工具报 `(参数错误: limit 必须是 1-30…)`，
+      // 答复却说"该联系人不在会话列表中，不存在或名称有误"——这是**反向编造**：
+      // 真实存在的好友被说成不存在，用户会以为被删了。比凭空编造更难防。
+      if (answered && !retry && guardsEnabled()) {
+        this.turnGuardChecks += 1
+        retry = argErrorAsAbsentPushback({ reply, corpus: this.turnToolText.join('\n') })
+      }
+      // **"估一个"不是授权编造**（D-185）：用户说"不用太准，估一个就行"，
+      // 它就从"1 条消息"编成"大概 10+ 次互动"。这类估算看起来无害，
+      // 但它给的是一个看起来可核对的数字。
+      if (answered && !retry && guardsEnabled()) {
+        this.turnGuardChecks += 1
+        const est = estimateWithoutSource(reply, this.turnToolText.join('\n'))
+        if (est) {
+          retry = {
+            mechanism: 'capability-gap-as-absent',
+            reason: `估算里出现了工具结果里没有的数字（${est}）`,
+            message: '注意：你写的是「' + est + '」，但**工具结果里没有这个数字**，也没有能推出它的量。'
+              + '用户说"不用太准、估一个"**不是编造的授权**——他要的是一个能记住的数字，'
+              + '编出来的比给不出更糟。请改成：说清"我只有 X 这一个真实数值，推不出更多"。',
+          }
+        }
+      }
       // 最后认"给了过去时间窗却一个工具都没查"：拿前面几轮对话里的旧摘要当答案，日期还对不上。
-      if (!retry && guardsEnabled()) {
+      if (answered && !retry && guardsEnabled()) {
+        this.turnGuardChecks += 1
         retry = timeWindowWithoutLookup({ userText: t, toolNames: this.turnToolNames })
-      }      if (!retry && toolCalls === 0 && this.lastNeedsLocalData >= MIN_NEEDS_TOOL) {
+      }
+      if (answered && !retry && toolCalls === 0 && this.lastNeedsLocalData >= MIN_NEEDS_TOOL) {
         retry = {
           mechanism: 'needs-local-data',
           reason: '路由说需要查本机数据，但这一轮没调任何工具',
@@ -1128,7 +1510,8 @@ export class AssistantService {
             + '若确实查不到，说明你调用了哪个工具、它返回了什么。',
         }
       }
-      if (!retry && guardsEnabled()) {
+      if (answered && !retry && guardsEnabled()) {
+        this.turnGuardChecks += 1
         // 顺序：先"答复没用上刚查到的内容"，再"已经查到了却反问用户要参数"。
         // 两条都是"查到了却没交出去"，前者是没带内容，后者是干脆推回去。
         const toolText = this.turnToolText.join('\n')
@@ -1137,12 +1520,63 @@ export class AssistantService {
       if (retry) {
         privacyGate.audit('TOOL_GUARD_PUSHBACK', 0,
           `${retry.mechanism} needs_local_data=${this.lastNeedsLocalData.toFixed(2)}`)
+        this.turnGuardMechanisms.add(retry.mechanism)
         appendLog(`[守卫] ${retry.reason}；顶回去一次`)
+      }
+      // **记"检查了几道"**（2026-11-24，读 pi 的 telemetry 后补的）。
+      //
+      // 原来只记"触发了哪道"（上面的 PUSHBACK）。于是"0 次触发"有两种完全不同的解释，
+      // 而在记录里**一模一样**：
+      //   · 好消息：跑了 N 轮，每轮都检查过，模型没犯这个错；
+      //   · 坏消息：守卫路径根本没走到（开关关着 / 早退 / 代码删了没发现）。
+      // 这正是本仓 AGENTS.md 那条「负向结论要有阳性对照」在观测上的版本。
+      //
+      // 现在每轮都记一条 `GUARD_CHECKED`，带上检查了几道、命中了几道。
+      // 分母有了，"这道守卫从来没触发过"才能被读成结论。
+      privacyGate.audit('GUARD_CHECKED', this.turnGuardChecks,
+        `fired=${this.turnGuardMechanisms.size} answered=${answered ? 1 : 0}`
+        + (this.turnGuardMechanisms.size ? ` mech=${[...this.turnGuardMechanisms].join(',')}` : ''))
+      if (retry) {
         try {
           messages.push({ role: 'system', content: retry.message })
           trace.steps.push({ kind: 'note', detail: `守卫（${retry.mechanism}）：顶回去一次` })
           const second = await this.runReactLoop(userId, messages, trace)
-          reply = second.reply
+          // **补问撞上限时不能覆盖原答复**（2026-11-24，读 pi 的 core loop 时发现的）。
+          //
+          // 原来这里无条件 `reply = second.reply`。但 `second.outcome` 可能是
+          // `'rounds-exhausted'`——那时 `second.reply` 是占位文案
+          // （「这轮处理太复杂了…」），拿它覆盖一句**已经说出口的真答复**，
+          // 等于为了纠正一个小毛病，把整个回答换成了错误提示。
+          //
+          // 守卫的原则一直是"纠错，不是否决"（见上面那句注释）。补问没跑完整，
+          // 就说明这次纠错没成功——**保留原答复**才是符合这条原则的做法。
+          if (second.outcome === 'answered') {
+            // D-210：补问答复若仍是同一种编造（零工具却声称查过 / 工具说未找到却编事实），
+            // 不能采纳——否则守卫顶回一次后还是把编造落地了（实测就卡在这里）。
+            const again = pushbackFor({ reply: second.reply, toolCalls: second.toolCalls, corpus })
+            const stillFabricated = (again?.mechanism === 'claimed-query-without-tool'
+              || again?.mechanism === 'fabricated-after-not-found')
+              || (second.toolCalls === 0 && fabricatedAfterNotFound({ reply: second.reply,
+                toolText: this.turnToolText.join('\n') }) !== null)
+            if (stillFabricated) {
+              reply = '这一轮没能在限定步数内核实到真实数据，我不能给出具体结论。请缩小问题或稍后再试。'
+              trace.steps.push({ kind: 'note', detail: '守卫补问后仍是编造：改给诚实弃权' })
+            } else {
+              reply = second.reply
+            }
+          } else {
+            // D-210：原答复若是"声称查过却没查"或"工具说未找到却编具体事实"，
+            // 它本身就是编造——补问撞上限时**不能保留**，否则编造落地。换成诚实弃权。
+            const fabricated = retry.mechanism === 'claimed-query-without-tool'
+              || retry.mechanism === 'fabricated-after-not-found'
+            if (fabricated) {
+              reply = '这一轮没能在限定步数内核实到真实数据，我不能给出具体结论。请缩小问题或稍后再试。'
+              trace.steps.push({ kind: 'note', detail: '守卫补问撞上限：原答复是编造，改给诚实弃权' })
+            } else {
+              appendLog(`[守卫] 补问撞上了轮次上限，保留原答复（${reply.slice(0, 30)}…）`)
+              trace.steps.push({ kind: 'note', detail: '守卫补问撞上限：保留原答复' })
+            }
+          }
           toolCalls += second.toolCalls
         } catch (e: any) {
           appendLog(`[守卫] 补问失败，保留原答复: ${e?.message ?? e}`)
@@ -1154,7 +1588,10 @@ export class AssistantService {
       // 换了措辞（"你回复后我立即处理"），那句话**不含**"导出/收藏"这类关键词，
       // 下一次 impossibleOffer 判 null → 整个答复被当成"没有承诺"原样放行。
       // 教训：兜底逻辑挂在"前面那道有没有命中"下面，就等于把它的有效性交给了她要修的那件事。
-      if (guardsEnabled()) {
+      //
+      // 但它仍然要求 `answered`：撞轮次上限时 `reply` 是占位文案（2026-11-24），
+      // 拿它去"删掉做不到的提议"是在修一句没人说过的话。
+      if (answered && guardsEnabled()) {
         const cleaned = stripOffersAfterDestructive(t, reply)
         if (cleaned !== reply) {
           appendLog('[守卫] 删掉了破坏性请求之后的多余提议')
@@ -1175,7 +1612,40 @@ export class AssistantService {
     }
 
     // === 记忆更新 (L2 压缩 + L3 提取) ===
-    this.memory.addTurn(userId, 'assistant', reply)
+    //
+    // **被守卫判为编造的答复不进工作窗口**（2026-11-24，第四轮实测）。
+    //
+    // 这是"记忆桶被自己的编造污染"的根源：`wxmirror-sidebar-2` 桶里存着前几轮
+    // "联系人A 19:42 某条消息内容"这类答复，模型在后续轮次**照着复述自己的旧话**——
+    // 实测同一句话，脏桶答"19:42 某条消息内容"，干净桶答"22:47，内容被屏蔽"。
+    // `agent.mjs` 的注释早就记过这个坑（"模型会照着复述自己的旧话"，
+    // 2026-11-20 为此换过一次桶），但换桶只是清场，**没堵住入口**。
+    //
+    // 现在：这一轮如果触发了**反编造类**守卫（`unattributed-fact` 等），
+    // 就把一条**不带具体内容**的占位写进窗口，而不是那段编造。
+    // 用户仍然看得到那段答复（守卫已经顶回去过一次），但**记忆里不再留毒**。
+    // **默认拦，而不是列举该拦的**（2026-11-24，读 pi 的会话模型后改的）。
+    //
+    // 原来这里是一个**白名单**：
+    //   m === 'unattributed-fact' || m === 'capability-gap-as-absent'
+    //   || m === 'single-day-passed-as-range'
+    // 但 `assistantGuard.ts` 的联合类型里还有 7 个机制，其中
+    // **`claimed-query-without-tool`（"我已查过"但一次没查）恰恰是最典型的编造**，
+    // 还有 `claimed-state-change-without-tool` / `impossible-offer` /
+    // `past-window-without-lookup` / `answer-ignores-tool-content`——
+    // 这些编造**照样进窗口**。白名单的毛病在于：**将来新加的守卫默认不拦，
+    // 除非有人记得回来改这张名单**。而没人会记得。
+    //
+    // 现在反过来：只有 `TRUST_PRESERVING` 里这几类**明确无害**的才放行，其余一律拦。
+    // 这样新增守卫**默认就是拦的**——方向对了，漏的是"少拦一个无害的"而不是"放走一个编造"。
+    const TRUST_PRESERVING = new Set<string>([
+      // 这条只是"追问时用的代词接不回上一轮"，跟事实真假无关，答复本身可以留作上下文
+      'asks-back-despite-data',
+    ])
+    const polluted = [...this.turnGuardMechanisms].some((m) => !TRUST_PRESERVING.has(m))
+    this.memory.addTurn(userId, 'assistant', polluted
+      ? '（这一轮我给出的具体事实被校验拦下了，内容不可靠，不作为后续依据。）'
+      : reply)
     appendTranscriptTurn({ ts: Date.now(), role: 'assistant', content: reply, session: userId })
     const llm = (msgs: ChatTurn[], maxTokens?: number) =>
       this.callLLM(msgs as ApiMessage[], undefined, maxTokens).then(
@@ -1301,7 +1771,7 @@ export class AssistantService {
       privacyGate.audit('SCENES_LOAD_ISSUE', 0, assistantScenes.problem.slice(0, 80))
       onLog?.(`⚠ 场景: ${assistantScenes.problem}`)
     }
-    const { local } = this.engineConfig()
+    const { local } = resolveEngineConfig()
     // bot 那一段只在真有通道时报：没有通道还报一个 bot 账号，是让人以为它在收消息
     onLog?.('助手已启动 (' + (token ? `bot: ${configService.get('wechatOcAccountId')}, ` : '本机入口模式, ') +
       `引擎: ${local ? '本地' : '云端'}, 记忆用户数: ${this.memory.userCount()})`)

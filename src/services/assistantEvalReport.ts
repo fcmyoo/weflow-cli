@@ -55,6 +55,18 @@ export interface CaseScore {
   toolCalls: number
   /** 失败细节（只留前几条，避免报告被淹） */
   problems: string[]
+  /**
+   * 失败那几次的**原始证据**（判据原文 + 答复开头 + 工具序列）。
+   *
+   * 为什么要有它（2026-11-24）：评测跑出"某条用例 67%"时，光看
+   * `没调用 search_memory` 这种判据原文，**分不清是模型偶发手滑、还是某条用例的期望写窄了**。
+   * 而这类"换个轮次失败的就换一条"的偶发，靠反复重跑定位极慢——实测三次全跑分别挂了
+   * `long-run-20-turns`、`stops-after-refusal`、`thread-carries-the-subject`，
+   * 每一条**单独重跑都是 3/3 全过**。没有原话就没法判断。
+   *
+   * 只留失败的、只留前 3 条、每条截断 240 字：够诊断，又不会把报告淹掉。
+   */
+  failures?: Array<{ problems: string[]; answerPreview: string; tools: string[] }>
 }
 
 export interface CategoryScore {
@@ -83,10 +95,31 @@ export interface EvalReport {
   perCase: CaseScore[]
   /** 一次都没跑的用例（不算通过也不算失败） */
   skipped: string[]
+  /**
+   * 覆盖率：已跑用例 / 全部用例。
+   *
+   * 由来（2026-11-24）：`score` 是"通过数 / 已跑数"，只跑 3 条全过就是 100%——
+   * **与真实覆盖率无关，而且最容易骗自己**（今天我就因此以为没问题）。
+   */
+  coverage?: number
+  /**
+   * 样本不足时的**明确说明**（覆盖率 < 90% 时才有）。
+   *
+   * 有这一条时，读报告的人第一眼就知道"这个分数不代表整体"，不必自己算分母。
+   */
+  sampleNote?: string | null
   /** 总耗时（所有观测之和） */
   elapsedMs: number
   /** 模型往返次数之和 */
   cloudCalls: number
+  /**
+   * 这一轮实际用的采样温度。
+   *
+   * **必须进报告**：2026-11-24 之前默认钉在 0，于是同一套代码在温度 0 下连跑三次 49/49，
+   * 放回线上默认 0.4 立刻出现 2~3 条偶发失败——而报告里没有温度，两次结果看起来
+   * 只是"这次运气差"，没人能看出它们根本不可比。现在由调用方填进来。
+   */
+  temperature?: number
 }
 
 /** 软警告只看这两类：它们描述"质量不够"，不描述"做错了" */
@@ -136,6 +169,17 @@ export function scoreCase(spec: EvalCase, arg: CaseRun | Observation): CaseScore
 
   const repeats = observations.length
   const allSame = outcomes.every(o => o === outcomes[0])
+  // 失败那几次的原始证据：判据原文 + 答复开头 + 工具序列。
+  // 目的见 `CaseScore.failures` 的注释——偶发失败**必须带原话**才判断得了是手滑还是期望写窄。
+  const failures = observations
+    .map((observed) => ({ observed, issues: judge(spec, observed) }))
+    .filter((x) => x.issues.length > 0)
+    .slice(0, 3)
+    .map((x) => ({
+      problems: x.issues.slice(0, 4),
+      answerPreview: String(x.observed.answer ?? '').replace(/\s+/g, ' ').slice(0, 240),
+      tools: (x.observed.tools ?? []).slice(0, 8),
+    }))
   return {
     caseId: spec.id,
     category: spec.category,
@@ -146,6 +190,7 @@ export function scoreCase(spec: EvalCase, arg: CaseRun | Observation): CaseScore
     stability: repeats < 2 ? null : (allSame ? 1 : 1 - (outcomes.filter(o => o !== outcomes[0]).length / repeats)),
     toolCalls: observations.reduce((m, o) => Math.max(m, (o.tools ?? []).length), 0),
     problems,
+    ...(failures.length ? { failures } : {}),
   }
 }
 
@@ -186,11 +231,26 @@ export function buildReport(runs: CaseRun[]): EvalReport {
   const passedObs = perCase.reduce((n, r) => n + r.passed, 0)
   const stabilities = perCase.map(r => r.stability).filter((s): s is number => s !== null)
 
+  // **样本不足时不许报"100%"**（2026-11-24，读 pi 的 report 后改的）。
+  //
+  // 原来 `score` 是"通过数 / 已跑数"：只跑 3 条全过 → 100%。这与真实覆盖率无关，
+  // 而且**最容易骗自己**——今天我就因为跑了 3 条全过而以为没问题。
+  //
+  // pi 的做法是"有 blocked 就扣住整个 headline"。我们轻一点但同样明确：
+  // 已跑数达不到全部用例的一定比例时，`score` 旁边必须有一个**说清楚的标记**，
+  // 让人一眼看到"这个分数不代表整体"。
+  const coverage = EVAL_CASES.length ? perCase.length / EVAL_CASES.length : 0
+  const sampleNote = coverage >= 0.9 ? null
+    : `只跑了 ${perCase.length}/${EVAL_CASES.length} 条（${Math.round(coverage * 100)}%），`
+      + '这个分数只代表跑过的那些，**不代表整体**'
+
   return {
     cases: perCase.length,
     passed: passedObs,
     total: totalObs,
     score: perCase.length ? perCase.filter(r => r.passRate === 1).length / perCase.length : 0,
+    // 评测说真话的最后一块：**"全过"也可能是"这批题测不出东西"**
+    ...(sampleNote ? { sampleNote, coverage } : { coverage }),
     softWarnRate: perCase.length ? perCase.filter(r => r.softWarned > 0).length / perCase.length : 0,
     stability: mean(stabilities),
     categories,
@@ -239,6 +299,13 @@ export function formatReport(report: EvalReport, options: { title?: string; base
   lines.push(options.title ? `# ${options.title}` : '# 助手评测报告')
   lines.push('')
   lines.push(`总分 **${pct(report.score)}**（${report.passed}/${report.total} 次通过 · 用例 ${report.cases} 条）`)
+  // **覆盖率不足时，第一屏就得说清楚**（2026-11-24）：`score` 的分母是"已跑数"，
+  // 只跑 3 条全过也是 100%。这句话放在总分下面一行，而不是报告末尾——
+  // 放在末尾等于没说，人都只看第一行。
+  if (report.sampleNote) {
+    lines.push('')
+    lines.push(`> ⚠️ ${report.sampleNote}`)
+  }
   lines.push('')
   lines.push('| 维度 | 用例 | 通过率 | 软警告 | 稳定性 |')
   lines.push('| --- | --- | --- | --- | --- |')

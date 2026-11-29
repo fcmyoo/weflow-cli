@@ -45,7 +45,15 @@ interface Harness {
  *                记忆压缩/事实提取（调用时不带 tools）固定回 '[]'。
  */
 function harness(replies: any[]): Harness {
-  const svc: any = new AssistantService()
+  // Jev 工具建议默认开（D-198），它和 fastRoute 共用 routeDecider 注入点。
+  // 这个文件测的是主循环/隐私/记忆，注入一个"不判任何工具"的判断层，
+  // 免得它去走真实 pythonBridge（那会让脚本调用次数的断言被干扰）。
+  const svc: any = new AssistantService({ routeDecider: async () => ({
+    success: true, model: 'no-op',
+    answers: Object.fromEntries(
+      ['get_messages', 'search_chats', 'list_sessions', 'get_todos', 'get_daily_report',
+       'get_sns', 'get_weread', 'get_stats'].map(n => [n, { type: 'noul', noul: 0 }])),
+  }) })
   const rounds: any[][] = []
   let memoryCalls = 0
   let i = 0
@@ -124,7 +132,8 @@ test('「记忆」如实报出三层状态与今日用量', async () => {
   assert.match(report, /工作窗口: \d+ 条/)
   assert.match(report, /长期事实: 1 条/)
   assert.match(report, /· 喜欢喝茶/)
-  assert.match(report, /隐私模式: strict/)
+  // 如实报出**当前配置**（出厂默认已改为 open，见 D-194）
+  assert.match(report, /隐私模式: open/)
   assert.match(report, /今日用量: 0\/100/, '配额只在常驻循环里累加，这里如实报 0')
 })
 
@@ -175,18 +184,24 @@ test('提示词里写死了：工具失败时不许替它编一个原因', async
 })
 
 test('工具结果出境前被脱敏：链接打码，原文不再出现', async () => {
-  const h = harness([
-    toolCall('search_memory', { keyword: '文档' }),
-    answer('好'),
-  ])
-  const user = newUser()
-  h.svc.memory.addFact(user, '项目文档 https://secret.example/x')
+  // 出厂默认已改为 open，测脱敏行为要显式设 balanced（open 不打码是设计）
+  const { configService } = await import('../src/services/configService.js')
+  const savedGet = configService.get.bind(configService)
+  ;(configService as any).get = (k: string) => (k === 'assistantPrivacy' ? 'balanced' : savedGet(k))
+  try {
+    const h = harness([
+      toolCall('search_memory', { keyword: '文档' }),
+      answer('好'),
+    ])
+    const user = newUser()
+    h.svc.memory.addFact(user, '项目文档 https://secret.example/x')
 
-  await h.svc.handleMessage(user, '文档在哪', 'text')
+    await h.svc.handleMessage(user, '文档在哪', 'text')
 
-  const toolText = toolMessages(h.rounds[1])[0].content as string
-  assert.match(toolText, /\[链接\]/)
-  assert.doesNotMatch(toolText, /secret\.example/, '脱敏后的文本不许再带着原文出境')
+    const toolText = toolMessages(h.rounds[1])[0].content as string
+    assert.match(toolText, /\[链接\]/)
+    assert.doesNotMatch(toolText, /secret\.example/, '脱敏后的文本不许再带着原文出境')
+  } finally { (configService as any).get = savedGet }
 })
 
 test('未知工具不崩，把「未知工具」如实喂回去', async () => {
@@ -545,14 +560,17 @@ test('「轨迹」不把发送者 ID 带进聊天里', async () => {
   assert.doesNotMatch(report, new RegExp(user), '账号标识没必要出现在聊天里')
 })
 
-test('系统提示里有当前时间：没有它，任何相对时间都是猜', async () => {
+test('发送里有当前时间：没有它，任何相对时间都是猜（且它不在第一条 system 里，以保缓存前缀稳定 D-213）', async () => {
   const h = harness([answer('好')])
   const user = newUser()
   await h.svc.handleMessage(user, '在吗', 'text')
 
-  const prompt: string = h.rounds[0][0].content
-  // 年-月-日（星期X）HH:MM
-  assert.match(prompt, /\[当前时间\] \d{4}-\d{2}-\d{2}（星期[日一二三四五六]）\d{2}:\d{2}/)
+  // D-213：时间从第一条 system 移到独立的动态 system 消息——整个第一轮 messages 里要有它，
+  // 但第一条（缓存前缀）里不能有时钟，否则每分钟变化会让隐式缓存全废。
+  const allText = h.rounds[0].map((m: any) => String(m.content || '')).join('\n')
+  assert.match(allText, /\[当前时间\] \d{4}-\d{2}-\d{2}（星期[日一二三四五六]）\d{2}:\d{2}/)
+  const firstSystem: string = h.rounds[0][0].content
+  assert.doesNotMatch(firstSystem, /\[当前时间\]/, '时间不能进第一条 system——会让缓存前缀每分钟失效')
 })
 
 test('同一轮里重复调同一个工具（参数相同）被跳过，并把话说明白', async () => {

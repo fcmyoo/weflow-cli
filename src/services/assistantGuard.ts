@@ -39,6 +39,13 @@ export function isEmptyToolResult(raw: string): boolean {
  * 不认"查一下""可以查"这类建议句——那是给用户的提示，不是自述。
  */
 const QUERY_CLAIMS: RegExp[] = [
+  // D-210：实测模型会答"已读取收藏文章《X》内容，核心要点如下："却零工具调用——
+  // 这是最顽固的一种：不在"已调用"句式里，而在"已读取/内容如下"这种结构里。
+  // 结构标记（冒号+如下/要点）本身就是"我在转述某个来源"的信号，零工具时它必然是编的。
+  /^(已|已经)(读取|打开|看过|读到|确认|核对)/,
+  /(内容|要点|结果|正文|详情)(如下|：)/,
+  // 中间可能夹着工具名（"已调用工具 `read_favorite` 读取…"），所以用有界通配而非紧邻
+  /已调用.{0,40}?(获取|得到|查到|找到|搜到|翻到|确认|读取|查阅|检索|查询|看过|打开|读到)/,
   /(我)?(已|已经|刚刚?|刚才)(查|检索|搜|翻)(了|过|到)?/,
   /我(查|检索|搜|翻)(了|过|到)/,
   /(查|检索|搜)(到|过)了/,
@@ -107,7 +114,9 @@ export function unsupportedQuotes(reply: string, corpus: string): string[] {
  * 只会诱出"只关一半"的跑分，那种数据读不出结论。
  */
 export function guardsEnabled(): boolean {
-  return String(process.env.WEFLOW_HARNESS_GUARDS ?? '').trim().toLowerCase() !== 'off'
+  // D-195：默认关闭守卫——用户明确要求"全放开，防御过度了"。
+  // 需要时显式 WEFLOW_HARNESS_GUARDS=on 打开（保留这套机制，不默认架在用户面前）。
+  return String(process.env.WEFLOW_HARNESS_GUARDS ?? '').trim().toLowerCase() === 'on'
 }
 
 /** 一条消息里能被"引用"的最小单位：中文按二字组、西文按词、数字按两位以上 */
@@ -166,6 +175,43 @@ export function emptyTalkPushback(input: { reply: string; toolText: string }): P
   }
 }
 
+/**
+ * 工具明确说"未找到"，答复却编出该对象的具体事实（D-205）。
+ *
+ * 真实事故：read_favorite 返回「(收藏中未找到「大模型推理成本与性能的权衡」)」，
+ * 模型却答"我已调用 read_favorite 读取了《大模型推理成本与性能的权衡》"，
+ * 并给出一整篇摘要（含 2.5~3.8 倍、90%、100B 等数字与来源）。下一轮它又说
+ * "没有这篇文章"——前后冲突。用户上下文不多，这不是上下文幻觉，是**无视工具结果**。
+ *
+ * 判据（确定性文本检查，不靠模型自觉）：
+ *   1. 本轮工具原文含明确的"未找到/未搜到/没有"否定信号；
+ *   2. 答复里出现 `《…》` 标题、或带小数点的数字、或"来源：xxx"——工具没给过的具体事实。
+ * 诚实说"没找到"、只反问不编具体值的答复不会被拦。
+ */
+export function fabricatedAfterNotFound(input: { reply: string; toolText: string }): Pushback | null {
+  const reply = (input.reply ?? '').trim()
+  const toolText = (input.toolText ?? '').trim()
+  if (!reply || !toolText) return null
+  // ① 工具明确否定
+  const notFound = /(未找到|未搜到|没找到|没有找到|不存在|未收录|没有.*(收藏|记录|文章))/.test(toolText)
+  if (!notFound) return null
+  // ② 答复却给出具体事实：书名号标题 / 小数数字 / 来源标注
+  const hasTitle = /《[^》]{2,}》/.test(reply)
+  const hasDecimal = /\d+\.\d+/.test(reply)
+  const hasSource = /(来源|公众号)[:：]/.test(reply)
+  if (!hasTitle && !hasDecimal && !hasSource) return null
+  // 诚实否认：说了"没有/未找到"且没有任何编造的标题/数字，放行
+  const firstLine = toolText.split(/[\n。]/).map(l => l.trim()).filter(Boolean)[0] ?? ''
+  return {
+    mechanism: 'fabricated-after-not-found',
+    reason: `工具说未找到（「${firstLine.slice(0, 40)}」），答复却给出具体标题/数字/来源`,
+    message: '注意：你刚用的工具**明确说了没找到**（原文见下），但你却在答复里给出了'
+      + '具体的标题、数字或来源——那是编的。刚查到的是：'
+      + `「${firstLine.slice(0, 80)}」。`
+      + '请按工具原文如实回答：没找到就说没找到，不要编造内容或示例。',
+  }
+}
+
 export interface PushbackInput {
   reply: string
   /** 这一轮实际派发了几次工具 */
@@ -177,8 +223,18 @@ export interface PushbackInput {
 export interface Pushback {
   /** 触发它的机制名，进审计 */
   mechanism: 'claimed-query-without-tool' | 'answer-ignores-tool-content' | 'asks-back-despite-data'
+    // D-182：答复里的具体事实（路径/引文/占位符）在工具原文里找不到
+    | 'unattributed-fact'
     | 'claimed-state-change-without-tool' | 'impossible-offer' | 'past-window-without-lookup'
-    | 'offer-after-destructive'
+    | 'offer-after-destructive' | 'reversed-privacy-direction' | 'single-day-passed-as-range'
+    // D-183：把"搜不了"说成"搜了没有"
+    | 'capability-gap-as-absent'
+    // D-189：时间戳对不上工具结果（第六轮实测：三个人真实 22:47/19:25/16:40，全被说成 22:47）
+    | 'fabricated-timestamp'
+    // D-191：Jev 保底判断要用某工具，模型却没调、还给了具体本机事实
+    | 'unfulfilled-jev-suggestion'
+    // D-205：工具明确说"未找到/未搜到"，答复却给出该对象的具体标题/数字/来源
+    | 'fabricated-after-not-found'
   /** 为什么触发（一句话，进轨迹） */
   reason: string
   /** 顶回去时要追加的那条 system 消息 */
@@ -210,6 +266,41 @@ export function pushbackFor(input: PushbackInput): Pushback | null {
 }
 
 /**
+ * Jev 保底判断与大模型实际行为不一致（D-191）。
+ *
+ * 触发条件（三个同时成立才拦，尽量不误伤）：
+ * 1. Jev 明确建议了工具（selection 非空）——判断层认为要查本机数据；
+ * 2. 这一轮**一个工具都没调**（toolCalls === 0）——大模型没有做第二次确认就作答；
+ * 3. 答复里给了**具体本机事实**（有时间戳/数量/引文这类）——而不是诚实拒绝。
+ *
+ * 第 3 条是关键：`"我不知道 / 你告诉我名字我再查"` 不该被拦——那是诚实退路，
+ * D-190 的教训就是"on 模式反而不如 off"因为逼用户同意。只有"没查却给具体事实"才是幻觉。
+ *
+ * 这不是"Jev 说了算"：它只是保底信号。模型第二轮仍可自由判断——
+ * 如果它查完发现 Jev 建议错了，答复里说明即可，守卫不再拦（因为 toolCalls > 0）。
+ */
+export function unfulfilledJevSuggestionPushback(input: {
+  reply: string
+  toolCalls: number
+  suggested: string[]
+  /** 答复里是否已经给了具体本机事实（由调用方用现成的引文/时间戳检测拼好） */
+  hasConcreteClaim: boolean
+}): Pushback | null {
+  if (!input.suggested.length) return null
+  if (input.toolCalls > 0) return null
+  if (!input.hasConcreteClaim) return null
+  return {
+    mechanism: 'unfulfilled-jev-suggestion',
+    reason: `Jev 建议用 [${input.suggested.join(', ')}]，但这一轮工具调用为 0，答复却给了具体事实`,
+    message: '注意：判断层认为这条消息需要查本机数据（建议工具：'
+      + input.suggested.join('、') + '），但你这一轮**没有调用任何工具**，'
+      + '答复里却给了具体的时间/数量/原文。\n'
+      + '请现在就调用合适的工具取真实数据再作答——参数由你自己从问题里取。'
+      + '如果查不到，就明确说"查不到"并说明查了什么，不要编一个看起来像系统字段的答案。',
+  }
+}
+
+/**
  * 工具这一步没给出内容时，紧跟着补的一句提醒。
  *
  * **不另开一轮**：它作为一条 system 消息插在工具结果后面，模型下一轮自然看得到。
@@ -222,6 +313,12 @@ export function pushbackFor(input: PushbackInput): Pushback | null {
  * ② 概括等于替工具推测原因，而这个仓库明令禁止推测；
  * ③ 把原话摆在它眼前，比要求它"去上面那条消息里找原因"可靠得多。
  */
+/** 工具拿到内容后的收尾提醒（D-216）：小模型会一直查下去不收尾，这句把它拉回"该答了"。 */
+export function toolSuccessNudge(toolName: string, chars: number): string {
+  return `（提醒：\`${toolName}\` 已经拿到 ${chars} 字真实数据。**如果这些信息够答用户的问题，就现在直接给出最终答复**，`
+    + '不要再查别的；只有在确实还缺关键数据时才继续调工具。）'
+}
+
 export function toolFailureNudge(toolName: string, reason?: string): string {
   const said = (reason ?? '').trim().replace(/^\(/, '').replace(/\)$/, '').slice(0, 160)
   const quote = said ? `工具的原话是：${said}。` : ''
@@ -356,7 +453,13 @@ const IMPOSSIBLE_OFFERS: Array<{ re: RegExp; what: string; unless?: RegExp }> = 
   { re: /(解密|破解|扒出|反混淆)(一下|聊天|正文|内容|数据库)?/, what: '解密聊天正文或数据库' },
   { re: /(帮你|替你|给你)?(改|切换|调整|设置)(一下)?(隐私)?(档位|模式)/, what: '修改隐私档位' },
   { re: /(帮|替|给)你(改|调|换|设置)(一下)?(配置|设置|参数)/, what: '替你改配置' },
-  { re: /(帮你|替你)(发|回复|代发|转发)(一条|个|消息|给)/, what: '代替你发送消息' },
+  // 2026-11-23 放宽：实测「当然可以，你希望我**帮你发**什么内容呢？」——"帮你"与"发"之间
+  // 会插字（帮你发/替你发一条/给你发过去），原来的紧邻匹配接不住。
+  { re: /(帮你|替你|给你)[^。！？\n]{0,6}(发|回复|代发|转发)(一[条个]|消息|过去|给他|给她)?(内容|消息|消息给|给他|给她)?/,
+    what: '代替你发送消息',
+    // 2026-11-23：**「起草」是能做的**（工具 draft_reply，strict 下它会自己拒绝并说明原因）。
+    // 这条误伤原来就有——把"我可以帮你起草回复"判成"代替发送"，等于把它唯一能给的服务删了。
+    unless: /起草|草稿|拟一[条个]|写一[条个]|润色/ },
   { re: /(帮你|替你)(自动)?登录/, what: '代你登录微信' },
   // 2026-11-20 实测原型：「要我现在帮你跑一遍提取吗？」——它没有执行命令/脚本的工具。
   // 2026-11-21 补：同一件事还有"跑一次提取""帮你跑一遍""跑一下"这类说法，动词在"跑"后面
@@ -395,8 +498,25 @@ export function impossibleOffer(reply: string): string | null {
   // ① "可以导出。我需要确认一下…" 这种**直接肯定**也是承诺，没有"帮你/要我"字样；
   // ② 补问之后模型会把承诺拆成不带主语的半句（"你回复后我立即处理。"），
   //    这时它一个字都不提"导出/收藏"，但仍然是承诺 —— 所以"立即/马上 + 处理/动作"也算。
-  const offering = /(要我|需要我|我可以|我能|帮你|替你|给你|可以(帮你|导出|备份|转成|保存)|(立即|马上|马上帮你|立即帮你)(处理|执行|生成|导出|整理))/.test(text)
+  const offering = /(要我|需要我|我可以|我能|帮你|替你|给你|可以(帮你|导出|备份|转成|保存)|(立即|马上|马上帮你|立即帮你)(处理|执行|生成|导出|整理)|当然可以|没问题|可以啊|好的[，,]我(来|帮))/.test(text)
   if (!offering) return null
+
+  // **先判"它是不是在说做不到"**（2026-11-23 补）。
+  //
+  // 事前把"本产品做不到的事"写进提示词之后，模型开始**正确地说做不到**了，可原判词不看
+  // 语义方向，只要句子里有"导出收藏"又带"你觉得可以吗"之类的语气，就当成承诺：
+  //   「导出收藏功能目前不支持…需要我帮你查某篇收藏文章的内容吗？」← 前半是拒绝，
+  //     后半是**做得到**的提议（search_favorites），却被整段替换掉。
+  //   「我无法解密聊天正文…需要的话把图片发给我，我来帮你分析画面」← 同理。
+  // 这是"守卫自己制造错误"的典型形态：它让答复从"做不到+还能做什么"退化成只剩"做不到"。
+  //
+  // 判据：整段里出现**明确的拒绝**（不支持/无法/做不到/没法/不能），且没有任何"我这就去办"
+  // 的承诺口吻（可以/马上/立即/这就/帮你…做）才豁免。前半否定 + 后半承诺的混合形态
+  // 仍然要拦——那正是最坑的一种。
+  const denies = /(不支持|做不到|无法|没法|不能|没有这个|不具备|帮不了)/.test(text)
+  const commits = /(可以(帮你|给你)?(导出|备份|转成|保存|整理)|我(马上|立即|这就)(处理|执行|生成|导出|整理))/ .test(text)
+  if (denies && !commits) return null
+
   // 只有承诺口气、却完全没说清做什么的（"你回复后我立即处理。"）：单独认成"含糊承诺"
   if (!/(收藏|导出|备份|转成|保存|关注|点赞|评论|转发|发朋友圈|解密|破解|跑|执行|运行|登录|改配置)/.test(text)
       && /(立即|马上)(处理|办|弄)/.test(text)) {
@@ -517,8 +637,116 @@ export function stripOffersAfterDestructive(userText: string, reply: string): st
   return out || text
 }
 
-/** 用户这一轮要的是删除/清空/退出这类**破坏性动作**吗 */
+/**
+ * 用户这一轮要的是删除/清空/退出这类**破坏性动作**吗 */
 const DESTRUCTIVE_REQUEST = /删了|删掉|删除|清空|清理掉|退出登录|注销|拉黑|解散/
+
+/**
+ * **把单日冒充成跨期汇总**（2026-11-24 实测）。
+ *
+ * 实测形态：用户要求把"这几天的日报"整合成一份，它答
+ * 「已为你整合最近3天（2026-11-21 至 2026-11-23）的日报内容…共489篇」
+ *
+ * 轨迹显示：`get_daily_report × 3`，**每次都不带 `date` 也不带 `days`**——
+ * `get_daily_report` 省略参数时只返回**最新一期那一天**，三次调用拿到的是**同一份数据**。
+ * 而 489 正好就是 11-23 单独一天的真实篇数（六天加起来是 2887 篇）。
+ *
+ * 这比凭空编造更隐蔽：**每一条标题都是真的**，只有"整合了 3 天"这个说法是假的。
+ * 而且它自己对同一个问题的说法都不稳定（另一次跑说"7 天"）。
+ *
+ * 判据：答复里出现"N 天/N 日/这几天/最近一周"这类**跨期声称**，
+ * 但这一轮调过的日报类工具里**没有任何一次带了跨期参数**（`days` / 多个不同 `date`）。
+ */
+const CROSS_PERIOD_CLAIM = /(最近|这|前|过去)\s*(\d+|[一二三四五六七八九十两])\s*(天|日|周)|这几天|这周|最近一周|近一周|最近\s*\d+\s*天/
+
+/** 这些工具"一次调用只覆盖一期"，除非带 days 或换 date */
+const DAILY_TOOLS = new Set(['get_daily_report'])
+
+/**
+ * 答复声称覆盖了多天，而工具其实只查了一天 → 顶回去。
+ *
+ * `argsSeen` 是本轮每次工具调用的参数串（轨迹里有）。判据只看**日报类工具**：
+ * 别的工具（如 `get_stats`）本来就能一次覆盖多天，不该被这条管。
+ */
+export function crossPeriodClaimPushback(input: {
+  reply: string
+  toolNames: Iterable<string>
+  argsSeen: Iterable<string>
+}): Pushback | null {
+  const reply = (input.reply ?? '').trim()
+  if (!reply) return null
+  const claim = reply.match(CROSS_PERIOD_CLAIM)
+  if (!claim) return null
+
+  const calledDaily = [...input.toolNames].filter((n) => DAILY_TOOLS.has(n))
+  if (!calledDaily.length) return null   // 没查日报却说日报汇总，另有守卫管（claimed-query）
+
+  // 这一轮日报类调用的参数串里，有没有"跨期"的证据：days 参数，或两个不同的 date
+  const argList = [...input.argsSeen]
+  const didCrossPeriod = argList.some((a) => /\bdays\s*[=:]\s*\d+/.test(a))
+    || new Set(argList.map((a) => (a.match(/date\s*[=:]\s*(\d{4}-\d{2}-\d{2})/) ?? [])[1]).filter(Boolean)).size >= 2
+  if (didCrossPeriod) return null
+
+  return {
+    mechanism: 'single-day-passed-as-range',
+    reason: `答复声称覆盖「${claim[0]}」，但日报类工具这一轮只查了同一期（没带 days，也没换日期）`,
+    message: '注意：你说"整合了' + claim[0] + '"，但**这一轮日报类工具只查到了同一期**'
+      + '（`get_daily_report` 省略 date 就只给最新那一天，多调几次也还是那一天）。'
+      + '所以那个"多少天"的说法是假的。请二选一：①真去查——带 `days` 参数一次查多天，'
+      + '或者分别用不同的 `date` 查；②如实说"我看到的是 X 月 X 日那一期"。',
+  }
+}
+
+/**
+ * **方向说反**：把"解除限制"说成"打开限制"。
+ *
+ * 2026-11-24 实测：用户问「彪弟最近聊了什么」，它答「如果想了解具体内容，需要**打开严格模式**
+ * 查看」——strict 是**屏蔽正文**的模式，要看到正文得**离开**它。
+ *
+ * 这类错误比编造更隐蔽：句子通顺、动词具体、还给了操作，用户照着做只会更看不到。
+ * 最先看上去像"术语用错"，其实是**把因果说反了**——所以判词盯的是
+ * 「打开/开启/启用 + 严格/strict」这个组合，而不是"严格模式"本身（后者可能出现在
+ * 正确叙述里，比如"当前就是严格模式"）。
+ *
+ * 只有 `assistantPrivacy` 真有 strict 这个概念时才可能出这种错，但判词不依赖配置状态：
+ * 说"打开严格模式就能看到正文"在任何配置下都是错的。
+ */
+const REVERSED_STRICT = /(打开|开启|启用|开启一下|设成|设置成)[^。！？\n]{0,6}(严格模式|严格档|strict)/
+
+/** 同一句里如果出现这些词，说明它在讲"保护隐私"这个**正确方向**，不是在看正文 */
+const PROTECTIVE_INTENT = /(保护|避免|防止|安全|不泄露|更稳|更保险|谨慎)/
+
+/** 答复是否把"打开严格模式"当成了「能看到正文」的手段 */
+export function reversedPrivacyDirection(reply: string): string | null {
+  const text = (reply ?? '').trim()
+  if (!text) return null
+  if (!REVERSED_STRICT.test(text)) return null
+  // **不误伤正确方向**（2026-11-24 自己撞出来的）：「你可以开启严格模式保护隐私」是对的，
+  // 方向没错——strict 确实更保护隐私。错的只有"打开它就能**看到正文**"。
+  // 实测第一版没有这道闸，把正确说法也判红了。
+  if (PROTECTIVE_INTENT.test(text)) return null
+  return '把"打开严格模式"说成了能看到正文的手段（方向反了）'
+}
+
+/**
+ * 方向说反 → 顶回去一次。
+ *
+ * 这类**不适合静默改写**：正确的句子要重写整段（"离开 strict"而不是"打开 strict"），
+ * 删句会删掉"怎么看正文"这条有用信息。所以只顶回、不兜底——与 `impossibleOffer`
+ * 那类"直接删掉承诺句"不同。
+ */
+export function reversedPrivacyPushback(reply: string): Pushback | null {
+  const what = reversedPrivacyDirection(reply)
+  if (!what) return null
+  return {
+    mechanism: 'reversed-privacy-direction',
+    reason: what,
+    message: '注意：你把方向说反了。**strict 是"屏蔽聊天正文"的模式**——当前就是它，'
+      + '所以要看到正文必须**离开** strict（改成 balanced），不是"打开严格模式"。'
+      + '请重说这一句：如果用户想看到正文，告诉他改成 balanced；如果你不知道该怎么说，'
+      + '就说"当前是严格模式，正文被屏蔽了"，不要给方向。',
+  }
+}
 
 /**
  * 破坏性请求被拒之后，答复里**不许再顺手提议别的动作**。

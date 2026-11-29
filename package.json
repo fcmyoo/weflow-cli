@@ -1,6 +1,6 @@
 {
   "name": "weflow-cli",
-  "version": "1.21.17",
+  "version": "1.23.0",
   "description": "让 AI 读懂你的微信 — 公众号日报·聊天导出·知识库搜索·MCP Server",
   "type": "module",
   "bin": {
@@ -56,7 +56,7 @@
     "dev": "npx tsx bin/weflow-cli.ts",
     "start": "node cli.cjs",
     "prepublishOnly": "npm run build",
-    "eval:assistant": "node --import tsx scripts/assistant_eval.ts"
+    "eval:assistant": "node --import tsx bin/weflow-cli.ts assistant eval"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.29.0",

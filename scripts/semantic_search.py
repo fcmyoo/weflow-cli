@@ -121,7 +121,7 @@ META_FILE = INDEX_DIR / 'meta.json'
 EMBEDDING_DIM = 1024  # 阿里云 text-embedding-v4 / 硅基流动 bge-m3 都是 1024 维
 BATCH_SIZE = 10  # 阿里云 text-embedding-v4 单次最多 10 条
 
-# ====== 硅基流动免费档的官方限流（D-177）======
+# ====== 硅基流动免费档的官方限流（D-218）======
 # 数字来自官方文档 api-docs.siliconflow.cn 的 "Rate limits" 页与该模型页，
 # 2026-11-18 实测核对：bge-m3 免费档 **RPM 2,000 / TPM 500,000 / 上下文 8K**。
 #
@@ -164,7 +164,7 @@ EMBEDDING_PROVIDERS = {
         'model': 'BAAI/bge-m3',
         'batch': 32,             # 硅基流动单请求可到 32 条；免费档有限流，退避重试而非填零
         'max_retry': 5,
-        # 免费档限流护栏（D-177）。官方 bge-m3 免费档：RPM 2000 / TPM 500000 /
+        # 免费档限流护栏（D-218）。官方 bge-m3 免费档：RPM 2000 / TPM 500000 /
         # 上下文 8K。`limit` 是开关位——只有走免费档的 provider 才启用护栏。
         'limit': True,
         'rpm': SF_RPM,

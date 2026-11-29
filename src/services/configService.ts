@@ -93,8 +93,10 @@ interface CliConfig {
   assistantGroupRequireMention: string
   /** 助手单轮快路径（D-035）：off(默认，与今天逐字段一致) | log(只记「本来会走哪条」) | on */
   assistantFastRoute: string
-  /** 词法快路径（D-168）：off | log(只记) | on(默认)。零模型调用，见 assistantIntent.ts */
+  /** 词法快路径（D-168/217）：on(默认，无 Jev 时的零依赖兜底) | log(只记) | off。零模型调用，见 assistantIntent.ts */
   assistantLexiconRoute: string
+  /** Jev 双重判断（D-191/217）：off(默认，词法路由已能零依赖兜底) | log(只判不拦) | on(判+不符则拦，可手动开) */
+  assistantJevDoubleCheck: string
   /** 本机面板用哪个记忆桶（空 = 自动：白名单恰好一条就用它）。见 src/panel/userId.ts */
   assistantPanelUser: string
   quickReplyContacts: string
@@ -135,7 +137,7 @@ const CONFIG_DIR = join(homedir(), '.weflow-cli')
 const CONFIG_FILE = join(CONFIG_DIR, 'config.json')
 
 export class ConfigService {
-  private config: CliConfig = { dbPath: '', wxid: '', decryptKey: '', decryptKey3x: '', dataVersion: '', dbPath3x: '', ntDbPath: '', ntKey: '', ntSalt: '', dbKeyMap: '', contactDbPath: '', contactKey: '', contactSalt: '', wechatOcToken: '', wechatOcAccountId: '', wechatOcBaseUrl: '', wechatOcSyncBuf: '', wechatOcContextTokens: '', wechatMediaDownload: 'false', whitelist: [], blacklist: [], whitelistEntries: [], blacklistEntries: [], vaultRepo: '', aiEngine: 'deepseek', wereadApiKey: '', deepseekApiKey: '', typesafeApiKey: '', dashscopeApiKey: '', siliconflowApiKey: '', embeddingProvider: 'siliconflow', minimaxApiKey: '', judgeProvider: 'native', openrouterApiKey: '', openrouterJudgeModel: '', judgeLocalUrl: '', judgeEndpoint: '', snsDbPath: '', snsKey: '', snsSalt: '', favDbPath: '', favKey: '', favPassphrase: '', emoticonSeed: '', assistantPrivacy: 'strict', localModel: '', aiBaseUrl: '', aiModel: '', aiApiKey: '', assistantWhitelist: '', assistantGroupWhitelist: '', assistantGroupRequireMention: 'true', assistantFastRoute: 'off', assistantLexiconRoute: 'on', assistantPanelUser: '', quickReplyContacts: '', skillDirs: '', skillDisabled: '', dailySources: '', dailySourceCategories: '', dailyExcludeTopics: '', dailyAiEnabled: 'true', dailyKeepImages: 'false', dailyMaxFailureRate: '', dailyMailTo: '' }
+  private config: CliConfig = { dbPath: '', wxid: '', decryptKey: '', decryptKey3x: '', dataVersion: '', dbPath3x: '', ntDbPath: '', ntKey: '', ntSalt: '', dbKeyMap: '', contactDbPath: '', contactKey: '', contactSalt: '', wechatOcToken: '', wechatOcAccountId: '', wechatOcBaseUrl: '', wechatOcSyncBuf: '', wechatOcContextTokens: '', wechatMediaDownload: 'false', whitelist: [], blacklist: [], whitelistEntries: [], blacklistEntries: [], vaultRepo: '', aiEngine: 'deepseek', wereadApiKey: '', deepseekApiKey: '', typesafeApiKey: '', dashscopeApiKey: '', siliconflowApiKey: '', embeddingProvider: 'siliconflow', minimaxApiKey: '', judgeProvider: 'native', openrouterApiKey: '', openrouterJudgeModel: '', judgeLocalUrl: '', judgeEndpoint: '', snsDbPath: '', snsKey: '', snsSalt: '', favDbPath: '', favKey: '', favPassphrase: '', emoticonSeed: '', assistantPrivacy: 'open', localModel: '', aiBaseUrl: '', aiModel: '', aiApiKey: '', assistantWhitelist: '', assistantGroupWhitelist: '', assistantGroupRequireMention: 'true', assistantFastRoute: 'off', assistantLexiconRoute: 'on', assistantPanelUser: '', quickReplyContacts: '', skillDirs: '', skillDisabled: '', dailySources: '', dailySourceCategories: '', dailyExcludeTopics: '', dailyAiEnabled: 'true', dailyKeepImages: 'false', dailyMaxFailureRate: '', dailyMailTo: '', assistantJevDoubleCheck: 'off' }
 
   /** 本进程修改过、待回写的字段 (多进程并发写保护) */
   private dirty = new Set<keyof CliConfig>()
@@ -205,7 +207,7 @@ export class ConfigService {
           favKey: data.favKey || '',
           favPassphrase: data.favPassphrase || '',
           emoticonSeed: data.emoticonSeed || '',
-          assistantPrivacy: data.assistantPrivacy || 'strict',
+          assistantPrivacy: data.assistantPrivacy || 'open',
           localModel: data.localModel || '',
           aiBaseUrl: data.aiBaseUrl || '',
           aiModel: data.aiModel || '',
@@ -215,6 +217,7 @@ export class ConfigService {
           assistantGroupRequireMention: data.assistantGroupRequireMention === 'false' ? 'false' : 'true',
           assistantFastRoute: data.assistantFastRoute || 'off',
           assistantLexiconRoute: data.assistantLexiconRoute || 'on',
+          assistantJevDoubleCheck: data.assistantJevDoubleCheck || 'off',
           assistantPanelUser: data.assistantPanelUser || '',
           quickReplyContacts: data.quickReplyContacts || '',
           skillDirs: data.skillDirs || '',
@@ -409,9 +412,13 @@ export class ConfigService {
   }
 
   isConfigured(): boolean {
-    const has4x = !!(this.config.dbPath && this.config.decryptKey)
+    // dbKeyMap 是「扫内存得到的按盐密钥表」：全新机器上 hook 取不到口令、但扫描能拿到
+    // 每个库的 key 时，配置里只有 dbPath + dbKeyMap。这种配置**是可用的**，
+    // 不认它会让用户「明明 scan 成功却被告知没初始化」。
+    const hasKeyMap = !!this.config.dbKeyMap
+    const has4x = !!(this.config.dbPath && (this.config.decryptKey || hasKeyMap))
     const has3x = !!(this.config.dbPath3x && this.config.decryptKey3x)
-    const hasNt = !!(this.config.ntDbPath && this.config.ntKey && this.config.ntSalt)
+    const hasNt = !!(this.config.ntDbPath && ((this.config.ntKey && this.config.ntSalt) || hasKeyMap))
     return has4x || has3x || hasNt
   }
 
@@ -437,7 +444,7 @@ export class ConfigService {
   }
 
   clear(): void {
-    this.config = { dbPath: '', wxid: '', decryptKey: '', decryptKey3x: '', dataVersion: '', dbPath3x: '', ntDbPath: '', ntKey: '', ntSalt: '', dbKeyMap: '', contactDbPath: '', contactKey: '', contactSalt: '', wechatOcToken: '', wechatOcAccountId: '', wechatOcBaseUrl: '', wechatOcSyncBuf: '', wechatOcContextTokens: '', wechatMediaDownload: 'false', whitelist: [], blacklist: [], whitelistEntries: [], blacklistEntries: [], vaultRepo: '', aiEngine: 'deepseek', wereadApiKey: '', deepseekApiKey: '', typesafeApiKey: '', dashscopeApiKey: '', siliconflowApiKey: '', embeddingProvider: 'siliconflow', minimaxApiKey: '', judgeProvider: 'native', openrouterApiKey: '', openrouterJudgeModel: '', judgeLocalUrl: '', judgeEndpoint: '', snsDbPath: '', snsKey: '', snsSalt: '', favDbPath: '', favKey: '', favPassphrase: '', emoticonSeed: '', assistantPrivacy: 'strict', localModel: '', aiBaseUrl: '', aiModel: '', aiApiKey: '', assistantWhitelist: '', assistantGroupWhitelist: '', assistantGroupRequireMention: 'true', assistantFastRoute: 'off', assistantLexiconRoute: 'on', assistantPanelUser: '', quickReplyContacts: '', skillDirs: '', skillDisabled: '', dailySources: '', dailySourceCategories: '', dailyExcludeTopics: '', dailyAiEnabled: 'true', dailyKeepImages: 'false', dailyMaxFailureRate: '', dailyMailTo: '' }
+    this.config = { dbPath: '', wxid: '', decryptKey: '', decryptKey3x: '', dataVersion: '', dbPath3x: '', ntDbPath: '', ntKey: '', ntSalt: '', dbKeyMap: '', contactDbPath: '', contactKey: '', contactSalt: '', wechatOcToken: '', wechatOcAccountId: '', wechatOcBaseUrl: '', wechatOcSyncBuf: '', wechatOcContextTokens: '', wechatMediaDownload: 'false', whitelist: [], blacklist: [], whitelistEntries: [], blacklistEntries: [], vaultRepo: '', aiEngine: 'deepseek', wereadApiKey: '', deepseekApiKey: '', typesafeApiKey: '', dashscopeApiKey: '', siliconflowApiKey: '', embeddingProvider: 'siliconflow', minimaxApiKey: '', judgeProvider: 'native', openrouterApiKey: '', openrouterJudgeModel: '', judgeLocalUrl: '', judgeEndpoint: '', snsDbPath: '', snsKey: '', snsSalt: '', favDbPath: '', favKey: '', favPassphrase: '', emoticonSeed: '', assistantPrivacy: 'open', localModel: '', aiBaseUrl: '', aiModel: '', aiApiKey: '', assistantWhitelist: '', assistantGroupWhitelist: '', assistantGroupRequireMention: 'true', assistantFastRoute: 'off', assistantLexiconRoute: 'on', assistantPanelUser: '', quickReplyContacts: '', skillDirs: '', skillDisabled: '', dailySources: '', dailySourceCategories: '', dailyExcludeTopics: '', dailyAiEnabled: 'true', dailyKeepImages: 'false', dailyMaxFailureRate: '', dailyMailTo: '', assistantJevDoubleCheck: 'off' }
     // clear 意图是全量重置: 所有字段标记为脏, 覆盖磁盘上的全部旧值
     this.dirty = new Set(Object.keys(this.config) as (keyof CliConfig)[])
     this.save()

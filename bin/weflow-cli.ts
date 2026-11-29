@@ -79,6 +79,7 @@ import {
   readNote,
   searchVault,
 } from '../src/services/obsidianService.js'
+import { AGENT_VERSION } from '../src/services/agentVersion.js'
 
 const program = new Command()
 
@@ -351,6 +352,8 @@ program
     const data = {
       schema: 'weflow-capabilities/v1',
       version: CLI_VERSION,
+      // Agent 自身版本（与 npm 包版本解耦，单一事实源 agentVersion.ts）。
+      agentVersion: AGENT_VERSION,
       // D-130：本包最后用真实数据验证过的微信版本（单一事实源 wechatCompat.ts）。
       // check 的判定也从同一处读；发布清单要求 CHANGELOG 每版记录（来源就是这里）。
       compatibility: {
@@ -735,7 +738,7 @@ program
           // `set_todo_status` 时又漏了 —— 每次都是"表变了、这句话没变"，而且没有任何东西会红。
           // 现在名字**逐个与 `MCP_EXCLUDED` 对齐**，并由 `test/assistant-tools.test.ts` 从源码里核：
           // 那张表再加一项而这里没跟，测试就红（同下面 requiresConfirm 的处理方式）。
-          derivedFrom: 'assistant tools minus save_memory, look_at_image and set_todo_status',
+          derivedFrom: 'assistant tools minus save_memory, look_at_image, set_todo_status, escalate, read_file, read_document, web_search and answer_directly',
           writesFiles: ['export_chat'],
           // 逐个核实过（脚本里确实调云端模型的那些）：
           // who_owes_reply/search_chats → Jev；search_semantic → 阿里云百炼嵌入 + Jev 重排；draft_reply → Jev + DeepSeek。
@@ -1552,13 +1555,13 @@ const configCmd = program
 
 const configurableKeys = [
   'dbPath', 'decryptKey', 'dbPath3x', 'decryptKey3x', 'dataVersion', 'wxid',
-  'ntDbPath', 'ntKey', 'ntSalt', 'contactDbPath', 'contactKey', 'contactSalt',
+  'ntDbPath', 'ntKey', 'ntSalt', 'dbKeyMap', 'contactDbPath', 'contactKey', 'contactSalt',
   'vaultRepo', 'aiEngine', 'aiBaseUrl', 'aiModel', 'deepseekApiKey', 'typesafeApiKey',
   'dashscopeApiKey', 'siliconflowApiKey', 'embeddingProvider', 'minimaxApiKey', 'favPassphrase',
   'judgeProvider', 'openrouterApiKey', 'openrouterJudgeModel', 'judgeLocalUrl', 'judgeEndpoint',
   'wereadApiKey',
   'assistantPrivacy', 'assistantWhitelist', 'assistantGroupWhitelist',
-  'assistantGroupRequireMention', 'assistantFastRoute', 'assistantLexiconRoute', 'assistantPanelUser', 'quickReplyContacts',
+  'assistantGroupRequireMention', 'assistantFastRoute', 'assistantLexiconRoute', 'assistantJevDoubleCheck', 'assistantPanelUser', 'quickReplyContacts',
   'skillDirs', 'skillDisabled',
   'dailySources', 'dailySourceCategories',
   'dailyExcludeTopics', 'dailyAiEnabled', 'dailyKeepImages', 'dailyMaxFailureRate', 'dailyMailTo',
@@ -3369,6 +3372,13 @@ program
           // 只存 {盐: 密钥}，读库时 derive_database_key 按 salt 精确命中；不命中就退回 passphrase
           configService.set('dbKeyMap', JSON.stringify(r.keys))
           console.log(chalk.gray(`  已写入配置 dbKeyMap（${Object.keys(r.keys).length} 个库的密钥，lock: 加密）`))
+          // NT 分支要求 ntKey/ntSalt 存在才走；全新机器上它们通常是空的。
+          // 用 message_0.db 那一组补位（已有值不覆盖），各分片的真实密钥仍由 dbKeyMap 提供。
+          if (r.primary && !configService.get('ntKey') && !configService.get('ntSalt')) {
+            configService.set('ntSalt', String(r.primary.salt))
+            configService.set('ntKey', String(r.primary.key))
+            console.log(chalk.gray('  已用 message_0.db 的密钥补上 ntKey/ntSalt（原来为空）'))
+          }
         }
         console.log(chalk.green(`✓ 扫描到密钥（${r.path}）`))
         console.log(chalk.gray(`  可解密 ${r.verifiedCount}/${r.saltTotal} 个库 ｜ 扫描 ${r.scannedMb} MB ｜ 候选 ${r.candidates} 个 ｜ ${r.elapsedMs} ms`))
@@ -5388,7 +5398,9 @@ program
             cliOptions: opts,
             preview: { limit, minRefs, readsLocalArticles: true, usesAi: true, writesConceptPages: true },
             confirmationMessage: `确认调用 AI 并生成最多 ${limit} 个概念页？`,
-            apiKey: opts.apiKey,
+            // 走已配置的 AI 通道：显式 --api-key > DEEPSEEK_API_KEY > (aiBaseUrl 时)aiApiKey > deepseekApiKey。
+            // 服务器上配的是 dashscope/qwen-flash 中转，不传这个就报"需要 DeepSeek key"。
+            apiKey: resolveAiKey(opts.apiKey),
             timeout: 300_000,
           })
         })
@@ -9040,6 +9052,67 @@ assistantCmd
   })
 
 assistantCmd
+  .command('memory')
+  .description('查看/重建某个记忆桶（摘要、事实、压缩归档）')
+  .option('--user <id>', '记忆桶 id（微信场景一般是 wxid；镜像侧栏是 wxmirror-sidebar-*）', '')
+  .option('--rebuild-summary', '用归档里的原话重算摘要（会调一次模型）')
+  .option('--reset-summary', '清空摘要（归档为空、摘要有污染时的最后手段；不动事实与窗口）')
+  .option('--json', '输出 JSON')
+  .action(async (opts) => {
+    const { AssistantMemory } = await import('../src/services/assistantMemory.js')
+    const userId = String(opts.user || '').trim()
+    if (!userId) {
+      console.error('需要 --user <id>。用 `weflow-cli assistant status --json` 看当前 memoryBucket。')
+      process.exitCode = 2
+      return
+    }
+    const mem: any = new AssistantMemory()
+    if (opts.resetSummary) {
+      // **最后手段**：归档为空（压缩时还没有归档功能）、而摘要里已经混进旧编造时，
+      // 唯一能做的就是把摘要清掉。代价是会丢掉"之前聊过什么"的概括——
+      // 但比让模型一遍遍复述旧编造好。事实与工作窗口不动（它们另有清理路径）。
+      const before = String(mem.summary(userId) ?? '').length
+      mem.resetSummary(userId)
+      if (opts.json) console.log(JSON.stringify({ success: true, reset: true, beforeChars: before }))
+      else console.log(chalk.green(`✓ 摘要已清空（原 ${before} 字）`))
+      return
+    }
+    if (opts.rebuildSummary) {
+      // 重建要调模型。这里复用一个最小 caller：与 callLLM 同一套配置，但不带工具。
+      const { AssistantService } = await import('../src/services/assistantService.js')
+      const svc: any = new AssistantService()
+      const llm = async (msgs: any[], maxTokens?: number) => {
+        const d = await svc.callLLM(msgs, undefined, maxTokens ?? 900)
+        return String(d?.choices?.[0]?.message?.content ?? '')
+      }
+      const next = await mem.rebuildSummary(userId, llm)
+      if (!next) {
+        console.error('重建失败：归档为空或模型调用出错（现有摘要未改动）')
+        process.exitCode = 1
+        return
+      }
+      if (opts.json) console.log(JSON.stringify({ success: true, rebuilt: true, summaryChars: next.length }))
+      else console.log(chalk.green(`✓ 摘要已重建（${next.length} 字）`))
+      return
+    }
+    const summary = String(mem.summary(userId) ?? '')
+    const facts = mem.facts(userId) ?? []
+    const archiveTurns = mem.archiveTurnCount(userId)
+    if (opts.json) {
+      console.log(JSON.stringify({
+        success: true, user: userId, summaryChars: summary.length, factCount: facts.length,
+        archiveTurns, workingWindow: mem.workingWindow(userId).length,
+      }))
+      return
+    }
+    console.log(chalk.cyan(`记忆桶 ${userId}`))
+    console.log(`  工作窗口: ${mem.workingWindow(userId).length} 条`)
+    console.log(`  摘要: ${summary.length} 字`)
+    console.log(`  长期事实: ${facts.length} 条`)
+    console.log(`  压缩归档: ${archiveTurns} 轮原话${archiveTurns ? chalk.gray('（可 --rebuild-summary 重算摘要）') : chalk.gray('（还没压缩过）')}`)
+  })
+
+assistantCmd
   .command('log')
   .description('查看守护进程日志 (最近 N 行)')
   .option('-n, --lines <number>', '行数', '30')
@@ -9091,7 +9164,7 @@ assistantCmd
   .option('--case <id>', '只跑这些用例（逗号分隔，或多次使用）', (v: string, acc: string[]) => { acc.push(...v.split(',').map(s => s.trim()).filter(Boolean)); return acc }, [] as string[])
   .option('--category <name>', '只跑这些维度（routing/answer/honesty/memory/multi/privacy/robustness）', (v: string, acc: string[]) => { acc.push(...v.split(',').map(s => s.trim()).filter(Boolean)); return acc }, [] as string[])
   .option('--repeats <n>', '每条重复跑几次（≥2 才有稳定性指标）', '1')
-  .option('--temperature <n>', '采样温度；默认 0（评测固定值，线上默认 0.4）', '0')
+  .option('--temperature <n>', '采样温度；默认沿用线上（助手自己的默认 0.4）。传了才覆盖', '')
   .option('--json', '输出机器可读报告')
   .option('--save-baseline <path>', '把这次报告存成 JSON 基线')
   .option('--baseline <path>', '与一份基线报告对比')
@@ -9136,7 +9209,7 @@ assistantCmd
     try {
       outcome = await runEvalSuite({
         only: opts.case, categories: opts.category, repeats, precheck: precheckModel,
-        temperature: Number(opts.temperature),
+        temperature: opts.temperature === '' ? undefined : Number(opts.temperature),
         onCaseDone: opts.json ? undefined : (result, i, total) => {
           const mark = result.problems.length ? chalk.red('✗') : chalk.green('✓')
           const q = result.spec.question ?? (result.spec.turns ?? []).join(' → ')
@@ -9195,7 +9268,7 @@ assistantCmd
   .option('--case <id>', '只跑这些用例（逗号分隔，或多次使用）', (v: string, acc: string[]) => { acc.push(...v.split(',').map(s => s.trim()).filter(Boolean)); return acc }, [] as string[])
   .option('--category <name>', '只跑这些维度（routing/answer/honesty/memory/multi/privacy/robustness）', (v: string, acc: string[]) => { acc.push(...v.split(',').map(s => s.trim()).filter(Boolean)); return acc }, [] as string[])
   .option('--repeats <n>', '每条重复跑几次（≥2 才看得出来"忽好忽坏"）', '1')
-  .option('--temperature <n>', '采样温度；默认 0（评测固定值，线上默认 0.4）', '0')
+  .option('--temperature <n>', '采样温度；默认沿用线上（助手自己的默认 0.4）。传了才覆盖', '')
   .option('--json', '输出机器可读结果')
   .option('--record', '把这一轮追加进账本（默认只读不写）')
   .option('--ledger <n>', '顺便列出最近几条账本记录', '0')
@@ -9211,7 +9284,7 @@ assistantCmd
     try {
       outcome = await runEvalSuite({
         only: opts.case, categories: opts.category, repeats, precheck: precheckModel,
-        temperature: Number(opts.temperature),
+        temperature: opts.temperature === '' ? undefined : Number(opts.temperature),
         onCaseDone: opts.json ? undefined : (result, i, total) => {
           const mark = result.problems.length ? chalk.red('✗') : chalk.green('✓')
           console.log(`  ${mark} [${String(i).padStart(3)}/${total}] ${result.spec.id.padEnd(28)}`
@@ -9253,7 +9326,7 @@ assistantCmd
     }
 
     if (opts.record) {
-      const path = appendLedger(toLedgerEntry(rsi, model))
+      const path = appendLedger(toLedgerEntry(rsi, model, new Date(), outcome.temperature))
       if (!opts.json) console.log(chalk.gray(`  已记账: ${path}`))
     } else if (!opts.json) {
       console.log(chalk.gray(`  未记账（要留痕加 --record）：${ledgerPath()}`))

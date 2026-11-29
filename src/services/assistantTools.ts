@@ -26,6 +26,7 @@ import {
   readNote,
   searchVault,
 } from './obsidianService.js'
+import { checkFileAccess, readFileSafe, levelLabel, type PrivilegeLevel } from './assistantPrivilege.js'
 
 const PKG_ROOT = resolvePackageRoot(import.meta.url)
 /**
@@ -329,6 +330,10 @@ export interface ToolContext {
    * 也与 `capabilities.read.draft.confirmationRequired` 对得上。
    */
   requiresConfirm?: boolean
+  /** 本会话的文件权限级别（D-199）：0=安全范围, 1=自主解锁只读跨目录, 2=白名单写。由 service 持有并逐轮传入。 */
+  privilegeLevel?: 0 | 1 | 2
+  /** 会话工作目录（L0 允许根之一） */
+  cwd?: string
 }
 
 /** 随某条消息一起发出去的图片。只在构造请求那一刻存在，不进记忆、不进审计内容。 */
@@ -830,7 +835,9 @@ export const TOOL_DEFS: ToolDef[] = [
       parameters: {
         type: 'object',
         properties: {
-          date: { type: 'string', description: '日期 YYYY-MM-DD；省略则最新一期（或配合关键词跨日期搜）' },
+          date: { type: 'string', description: '日期 YYYY-MM-DD。**省略 = 只给最新一期那一天**'
+            + '（不是"多天合起来"）。要跨多天用 days 参数，一次就够——'
+            + '**不要为了凑天数重复调多次，每次都只会拿到同一期**' },
           topic: { type: 'string', description: '分类过滤: AI | 学术 | 新闻 | 文学 | 投资' },
           keyword: { type: 'string', description: '标题/摘要/来源关键词。不给 date 时跨日期搜' },
           days: { type: 'number', description: '跨日期搜的时间窗(天), 默认 7, 上限 60' },
@@ -1035,6 +1042,21 @@ export const TOOL_DEFS: ToolDef[] = [
   {
     type: 'function',
     function: {
+      name: 'answer_directly',
+      description: '**当你判断这条消息不需要查任何本机数据、可以直接回答时，调用这个工具**。'
+        + '它不执行查询，只是明确记录"我判断这条不用查"并给出一句理由。'
+        + '在 tool_choice=required 的模式下，它是你的"直接回答"出口——用它代替空谈，'
+        + '不要为了凑工具调用去调无关的查询工具。调用后请直接基于已有上下文给出最终答复。',
+      parameters: {
+        type: 'object',
+        properties: { reason: { type: 'string', description: '为什么不需要查（一句话）' } },
+        required: ['reason'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
       name: 'get_stats',
       description: '本地数据总览：会话数、收藏总数、日报文章数与覆盖天数、主题分布、概念页数。'
         + '适合「我一共有多少数据」这类总览问题；单看公众号推送用 get_reading_stats。',
@@ -1198,6 +1220,44 @@ export const TOOL_DEFS: ToolDef[] = [
   {
     type: 'function',
     function: {
+      name: 'read_document',
+      description: '读取本地文件的**内容**（按格式自动解析）：PDF、Word(.doc/.docx)、'
+        + 'Excel(.xls/.xlsx)、PPT(.pptx)、HTML、以及纯文本/代码文件。'
+        + '用户让你看某个文件的内容时用这个，'
+        + '比 read_file 强——它能解析二进制格式。'
+        + '**给 path（完整路径）或 name（只有文件名）二选一**：用户说"这个 pdf""他发的那个文件"、'
+        + '你从 get_messages 里拿到 `[文件] xxx.pdf` 的文件名后，用 name 传文件名，'
+        + '工具会自动去微信文件目录定位真实路径——不要自己猜路径。'
+        + '走与 read_file 相同的权限：工作区外的文件要先 escalate(level=1) 解锁（只读）。长文档会截断。',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: '文件路径（绝对路径，或相对工作目录）' },
+          name: { type: 'string', description: '只有文件名时传这个（如 figure (2).pdf），自动在微信文件目录定位' },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'web_search',
+      description: '通用网页搜索（Bing 公开搜索页，不是公众号搜索）。'
+        + '查实时/外部的公开信息——新闻、资料、某个事实的出处——用这个；'
+        + '搜自己的聊天/收藏/知识库用 search_chats / search_favorites / search_knowledge。'
+        + '返回搜索结果的标题、链接与摘要。',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: '搜索词' },
+        },
+        required: ['query'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
       name: 'format_article',
       description: '把 Markdown 转成能直接粘进公众号编辑器的 HTML 片段（纯本地转换，不联网、不写文件）。'
         + '主题名用 list_themes 查。',
@@ -1280,6 +1340,22 @@ export const TOOL_DEFS: ToolDef[] = [
   {
     type: 'function',
     function: {
+      name: 'escalate',
+      description: '自主提升本会话的文件权限。level=1 解锁"只读访问工作区外任意路径"（AI 自己提权，'
+        + '用户口头要求读某处文件时用它）；level=0 收回，回到安全范围。'
+        + '**上限是 1**：L2（工作区外写入/执行命令）是白名单人工配置，不通过本工具开放，别试图提更高。',
+      parameters: {
+        type: 'object',
+        properties: {
+          level: { type: 'number', description: '1 = 解锁只读跨目录；0 = 收回。不要传 2。' },
+        },
+        required: ['level'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
       name: 'obsidian_read',
       description: '读 Obsidian 库里的一篇笔记（正文全文）。'
         + '路径用 obsidian_search 给出的那种相对路径（如 Wiki/Concepts/xxx.md）。',
@@ -1288,6 +1364,22 @@ export const TOOL_DEFS: ToolDef[] = [
         properties: {
           path: { type: 'string', description: '笔记路径，相对库根' },
           vault: { type: 'string', description: '库名，默认当前活动库' },
+        },
+        required: ['path'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'read_file',
+      description: '读取本机一个文本文件的原文（只读）。L0 默认只能读安全范围内（包目录 / 数据目录 / 工作目录）；'
+        + '用户让你读工作区外的文件时，先用 escalate(level=1) 自主解锁，再调本工具。'
+        + '文件过大会截断。没有写文件的能力——那是 L2 白名单，不开放。',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: '文件路径（绝对路径，或相对工作目录）' },
         },
         required: ['path'],
       },
@@ -1334,6 +1426,15 @@ export const MCP_EXCLUDED: Record<string, string> = {
   // 助手在微信/面板里可以替你翻转一条待办状态，但外部 MCP 客户端不行——
   // 那条路上没有"你"，只有调用方；一条机器指令顺手改掉你的待办，不该是默认能力。
   set_todo_status: '待办是本地状态，MCP 那条路上没有用户可确认；改状态请在微信/面板里说，或用 CLI 的两段式 todos done',
+  // 提权工具绝不暴露给外部 MCP 客户端（D-199）：那两条路上没有"用户口头要求"，
+  // 一个机器调用自己 escalate 去读工作区外的文件，等于把提权面开给任何能调 MCP 的进程。
+  escalate: '提权是用户口头授权的语义，MCP 那条路上没有用户，不允许机器自主提权',
+  read_file: '读任意文件是 L1 提权能力，不开放给外部 MCP 客户端',
+  web_search: '联网搜索会消耗 deepseekApiKey 的额度并出网；MCP 那条路不该替调用方花用户的钱，'
+    + '助手在微信/面板里可用，外部客户端要搜自己接搜索工具',
+  read_document: '解析本地任意格式文件是 L1 提权能力，与 read_file 同类，不开放给外部 MCP 客户端',
+  answer_directly: '这是 harness 内部控制工具（tool_choice=required 时的"不用查"逃生舱），'
+    + '不是给用户的能力；外部 MCP 客户端本来就用 auto，不需要它',
 }
 
 export const MCP_TOOL_DEFS = TOOL_DEFS.filter(tool => !(tool.function.name in MCP_EXCLUDED))
@@ -1343,9 +1444,28 @@ export const MCP_TOOL_DEFS = TOOL_DEFS.filter(tool => !(tool.function.name in MC
  *  而工具结果是要出境的。
  */
 function fail(what: string, result: { error?: string; stderr?: string }): string {
-  const detail = [result.error, result.stderr].filter(Boolean).join(' · ')
+  // **优先说清根因，不要把进度信息当原因**（2026-11-24）。
+  //
+  // 实测：`who_owes_reply` 每个会话都连不上本地判断服务（`Connection refused`），
+  // 而 `stderr` 打的是「判断完成 0/20，耗时 9.7s」——于是工具返回
+  // 「(欠账查询失败: 脚本没有给出可解析的 JSON · 扫描 38 个… | 判断完成 0/38)」。
+  // **真正的错误 `Connection refused` 一个字都没出现**，用户和模型都不知道是服务没起来。
+  //
+  // 规则：`error`/`stderr` 里若有可识别的根因（连接失败/超时/缺文件/权限），就说那一句；
+  // 否则才退回拼接，且 `stderr` 只在含有异常字样时才带进来（进度条不该冒充原因）。
+  const error = String(result.error ?? '').trim()
+  const stderr = String(result.stderr ?? '').trim()
+  const rootCause = (error + '\n' + stderr)
+    .split(/[\n·|]+/)
+    .map((s) => s.trim())
+    .find((s) => /(Connection refused|ECONNREFUSED|连不上|timed out|超时|No such file|ModuleNotFound|Permission denied|ECONNRESET)/i.test(s))
+  if (rootCause) {
+    const { safe } = privacyGate.redact(rootCause)
+    return `(${what}: ${safe.slice(0, 160)})`
+  }
+  const detail = [error, /异常|Error|Traceback|failed/i.test(stderr) ? stderr : ''].filter(Boolean).join(' · ')
   const { safe } = privacyGate.redact(detail)
-  return `(${what}${safe ? ": " + safe : ""})`
+  return `(${what}${safe ? ': ' + safe : ''})`
 }
 
 /**
@@ -1528,18 +1648,44 @@ function confirmPreview(what: string): string {
   ].join(String.fromCharCode(10))
 }
 
+/**
+ * `executeTool` 真正**分发到分支**的工具名 —— 供 `test/tool-registry.test.ts` 用。
+ *
+ * 由来（2026-11-24）：那个测试原来靠「读源码 → 正则抓 `case 'x':`」判断"声明表与实现
+ * 对得上"。脆弱依赖：拆文件、换写法、加注释都可能误判。
+ *
+ * **第一次改法失败了，值得记**：我把 `add(name)` 放在 `switch` 之前，结果正控
+ * （临时删掉一个 case）显示测试**照样绿**——因为"进过函数"不等于"匹配到了分支"。
+ * 现在改为在**每个 case 的开头**记，`default` 不记。这样"声明了却没有实现"
+ * 才会真的反映在这个集合里。
+ */
+export const HANDLED_TOOL_NAMES = new Set<string>()
+
 export async function executeTool(name: string, args: Record<string, any>, ctx: ToolContext): Promise<string> {
   try {
     switch (name) {
       case 'list_sessions': {
+        HANDLED_TOOL_NAMES.add('list_sessions')
         await ensureDb()
-        const limit = boundedToolInteger(args.limit, 15, 30)
+        // 上限从 30 放到 60（2026-11-24，第五轮实测）：真实会话常常超过 30，
+        // 而超出的那些**模型永远看不到**——它会据"列表里没有"断言"这个会话不存在"
+        // （实测：`示例会话`、`示例群` 都被这样判过死刑，而它们真实存在）。
+        // 60 条会话的文本量仍可接受（每行 ~40 字 ≈ 2.4k 字），比"看不见 14 个会话"划算。
+        const limit = boundedToolInteger(args.limit, 15, 60)
         const sessions = await chatService.listSessions(undefined, limit)
         if (!sessions.length) return '(未查到会话, 数据库可能未连接)'
-        return sessions.map(s =>
+        // **截断必须说出来**（2026-11-24）：取到 limit 条时，列表很可能被截断。
+        // 不说的话模型会说"列表里没有 X，所以 X 不存在"——而 X 可能就在没取到的那部分。
+        const shown = sessions.map(s =>
           `· ${s.displayName || s.username}: ${(s.summary || '').replace(/\n/g, ' ').slice(0, 30)}`).join('\n')
+        if (sessions.length < limit) return shown
+        return shown + '\n'
+          + `（以上是最新的 ${sessions.length} 个会话，**可能还有更早的没列出来**。`
+          + '这一行是提醒：如果用户问的会话不在这份列表里，**不能据此说它不存在**——'
+          + '要么调大 limit，要么直接用 `get_messages` 按名字查。）'
       }
       case 'get_messages': {
+        HANDLED_TOOL_NAMES.add('get_messages')
         const contact = String(args.contact || '')
         if (!contact) return '(缺少 contact 参数)'
         const limit = boundedToolInteger(args.limit, 20, 50)
@@ -1600,6 +1746,7 @@ export async function executeTool(name: string, args: Record<string, any>, ctx: 
         return windowed ? `（${windowLabel}，共 ${msgs.length} 条）\n${rendered}` : rendered
       }
       case 'look_at_image': {
+        HANDLED_TOOL_NAMES.add('look_at_image')
         const contact = String(args.contact || '')
         // 句柄在 get_messages 里长这样：`[图片 #1234]`。允许带不带 `#` 都接受——模型从
         // 上下文里抄一个编号过来，"抄得像不像"不该决定它能不能看图。
@@ -1672,6 +1819,7 @@ export async function executeTool(name: string, args: Record<string, any>, ctx: 
         return `(已附上图片 #${image}（${size}）。你能看到它了，直接据此回答。)`
       }
       case 'search_favorites': {
+        HANDLED_TOOL_NAMES.add('search_favorites')
         await ensureDb()
         // 不给关键词就是"最近收藏了什么"——这一问在聊天里很自然，没理由逼调用方编一个词
         const keyword = String(args.keyword || '')
@@ -1689,6 +1837,7 @@ export async function executeTool(name: string, args: Record<string, any>, ctx: 
           }).join('\n')
       }
       case 'read_favorite': {
+        HANDLED_TOOL_NAMES.add('read_favorite')
         await ensureDb()
         const keyword = String(args.keyword || '')
         if (!keyword) return '(缺少 keyword 参数)'
@@ -1715,6 +1864,7 @@ export async function executeTool(name: string, args: Record<string, any>, ctx: 
         return `「${art.title || '无标题'}」(${art.source_name || '未知来源'}) 正文:\n${text}`
       }
       case 'get_daily_report': {
+        HANDLED_TOOL_NAMES.add('get_daily_report')
         const dates = existsSync(bizDailyDir())
           ? readdirSync(bizDailyDir()).filter(d => /^\d{4}-\d{2}-\d{2}$/.test(d)).sort().reverse()
           : []
@@ -1791,6 +1941,7 @@ export async function executeTool(name: string, args: Record<string, any>, ctx: 
           list.slice(0, limit).map(fmt).join('\n')
       }
       case 'get_sns': {
+        HANDLED_TOOL_NAMES.add('get_sns')
         await ensureDb()
         if (String(args.mode || 'timeline') === 'users') {
           // 谁常发朋友圈：本地把最近的时间线按发帖人聚合。**不新增出境**——数据本来就在这一条工具里。
@@ -1823,6 +1974,7 @@ export async function executeTool(name: string, args: Record<string, any>, ctx: 
         }).join('\n')
       }
       case 'get_weread': {
+        HANDLED_TOOL_NAMES.add('get_weread')
         const { wereadService } = await import('./wereadService.js')
         const mode = String(args.mode || 'shelf')
         const apiKey = (await import('./configService.js')).configService.get('wereadApiKey')
@@ -1910,6 +2062,7 @@ export async function executeTool(name: string, args: Record<string, any>, ctx: 
         }
       }
       case 'get_todos': {
+        HANDLED_TOOL_NAMES.add('get_todos')
         const status = String(args.status || 'pending')
         // 走 pythonBridge（唯一的脚本调用入口）：失败原因分三类报出来，不解析人类可读文本。
         // `--meta` 是为了分清"没有待办"与"从没提取过"——两者在 `--json` 下都是空数组，
@@ -1946,6 +2099,7 @@ export async function executeTool(name: string, args: Record<string, any>, ctx: 
             `· [${t.urgency || '中'}] ${t.task || t.content || t.text || t.title}${t.deadline && t.deadline !== '未提及' ? ` (截止 ${t.deadline})` : ''}${idTag(t)}`).join('\n')
       }
       case 'search_chats': {
+        HANDLED_TOOL_NAMES.add('search_chats')
         // 跨会话检索：本机 message_fts 索引 + 判断模型挑查询词（**只发候选词与问题，不发聊天内容**）
         const question = String(args.question || '').trim()
         if (!question) return '(缺少 question 参数)'
@@ -1978,6 +2132,7 @@ export async function executeTool(name: string, args: Record<string, any>, ctx: 
         return lines.join('\n')
       }
       case 'who_owes_reply': {
+        HANDLED_TOOL_NAMES.add('who_owes_reply')
         // 谁在等我回话：逐会话问一次判断模型（较慢）。**不给正文**——真要看他写了什么，
         // 用 get_messages 单独查，那条路有完整的隐私处理。
         const days = boundedToolInteger(args.days, 14, 60, 'days')
@@ -2009,6 +2164,7 @@ export async function executeTool(name: string, args: Record<string, any>, ctx: 
         return lines.join('\n')
       }
       case 'draft_reply': {
+        HANDLED_TOOL_NAMES.add('draft_reply')
         // 起草：判断（Jev）→ 起草（DeepSeek）→ 排序（Jev）。**只产出文本，绝不发送**——
         // 仓库里"发送"本来就不可达（TOOL_DEFS 没有任何 send 类工具），这里也不新增。
         const contact = String(args.contact || '')
@@ -2110,6 +2266,7 @@ export async function executeTool(name: string, args: Record<string, any>, ctx: 
         return lines.join('\n')
       }
       case 'search_semantic': {
+        HANDLED_TOOL_NAMES.add('search_semantic')
         // 语义/同义检索（向量相似度 + 决策模型重排）。字面词搜不到时用这条。
         // **出境说明**：查询词要发阿里云百炼做嵌入，候选片段要发判断模型重排——
         // 两者都在仓库既有的云端路径上（不是新类别），但这里如实写出来。
@@ -2167,6 +2324,7 @@ export async function executeTool(name: string, args: Record<string, any>, ctx: 
         }).join(nl)
       }
       case 'export_chat': {
+        HANDLED_TOOL_NAMES.add('export_chat')
         // **写操作**，边界写死：只往 output/exports/ 下**新建**目录（名字带时间戳），绝不覆盖；
         // 路径由这里拼，模型给不了任意路径。用户是在对话里明确要求的，这就是那次确认。
         const contact = String(args.contact || '').trim()
@@ -2203,6 +2361,7 @@ export async function executeTool(name: string, args: Record<string, any>, ctx: 
         return `已导出 ${result.count ?? 0} 条消息到 ${shown}/（${format}${suffix}）`
       }
       case 'search_knowledge': {
+        HANDLED_TOOL_NAMES.add('search_knowledge')
         const kw = String(args.keyword || '')
         if (!kw) return '(缺少 keyword 参数)'
         const line = toolLine(args.line)
@@ -2247,7 +2406,36 @@ export async function executeTool(name: string, args: Record<string, any>, ctx: 
             .slice(0, 5)
           if (!contentHits.length) {
             // **说清是哪个范围里没收录**：只写"知识库未收录"会被读成整个知识库都没有
-            return `(${lineLabelOf(line)}没收录「${kw}」, 这一趟看了 ${total} 个概念页`
+            //
+            // **`total === 0` 是另一回事**（2026-11-24）：那时不是"查了没命中"，
+            // 而是**根本没有概念页可查**（知识库还没编译过）。原措辞两种情况都说
+            // "看了 0 个概念页"，模型和用户都分不清——这与 D-183 是同一类混淆
+            // （"搜不了"被说成"搜了没有"），后果同样严重：用户会以为"确实没有这个概念"。
+            if (total === 0) {
+              return `(${lineLabelOf(line)}**还没有概念页**（知识库还没编译过），`
+                + '所以这次不是"查了没找到"，而是**根本没东西可查**。'
+                + '要查需要先在终端跑知识库编译；在那之前别告诉用户"知识库里没有"。'
+                + (line === 'all' ? ')' : '；`line: \'all\'` 可以连另一条线一起搜)')
+            }
+            // 概念页里没有 ≠ 知识库里没有：文章标题/原文可能提到了但没提炼成概念页。
+            // 实测"端侧超节点"在语义索引里有整篇文章，概念页却搜不到——模型答"知识库没收录"是错的。
+            // 这里调语义搜索兜底（同一工具内，模型不用知道有两套系统，D-206）。
+            const semKey = String(configService.get('dashscopeApiKey') || '')
+            if (semKey) {
+              const sem = await runPythonJson<any>('semantic_search.py',
+                ['search', kw, '--line', line, '--top-k', '5', '--no-rerank', '--api-key', semKey])
+              if (sem.ok && sem.data?.success && (sem.data.results || []).length) {
+                const rows = sem.data.results.slice(0, 5).map((it: any, i: number) => {
+                  const title = String(it.title || '').replace(/\s+/g, ' ').slice(0, 80)
+                  const date = it.date || ''
+                  return `${i + 1}. ${title}${date ? `（${date}）` : ''}`
+                })
+                // 肯定结论放最前：之前以"概念页里没有"开头，模型只读半句就答"知识库没有"——
+                // 与"被校验拦下"那句同类：否定词开头会盖过后面的肯定结果（D-207）。
+                return `语义搜索在**文章原文**里找到 ${sem.data.results.length} 篇关于「${kw}」的文章:\n${rows.join('\n')}\n（这些是文章原文，不是概念页——照着标题与日期如实回答，别说"知识库里没有"。）`
+              }
+            }
+            return `(${lineLabelOf(line)}没收录「${kw}」, 这一趟看了 ${total} 个概念页，语义索引里也没找到`
               + (line === 'all' ? ')' : '；`line: \'all\'` 可以连另一条线一起搜)')
           }
           return `正文提及「${kw}」的概念页（${lineLabelOf(line)}）:` + '\n'
@@ -2284,7 +2472,15 @@ export async function executeTool(name: string, args: Record<string, any>, ctx: 
         if (missing) out.push(`（另有 ${missing} 个相关概念尚未建页，查不到）`)
         return out.join('\n')
       }
+      case 'answer_directly': {
+        HANDLED_TOOL_NAMES.add('answer_directly')
+        // 逃生舱：不查数据，只记录模型"判断不用查"的理由。它让 tool_choice=required
+        // 模式下模型有明确出口，不必为了凑调用去调无关工具（D-215）。
+        const reason = String(args.reason || '').trim().slice(0, 120)
+        return `(已记录判断：这条不需要查本机数据${reason ? `——${reason}` : ''}；请直接基于已有上下文作答)`
+      }
       case 'get_stats': {
+        HANDLED_TOOL_NAMES.add('get_stats')
         await ensureDb()
         const sessions = await chatService.listSessions(undefined, 1000)
         const fav = await chatService.getFavorites({ limit: 1 })
@@ -2324,6 +2520,7 @@ export async function executeTool(name: string, args: Record<string, any>, ctx: 
         return lines.join('\n')
       }
       case 'get_reading_stats': {
+        HANDLED_TOOL_NAMES.add('get_reading_stats')
         const days = boundedToolInteger(args.days, 7, 90, 'days')
         const r = await runPythonJson<any>('daily_stats.py',
           ['--days', String(days), '--json'], { timeoutMs: 60_000 })
@@ -2346,17 +2543,20 @@ export async function executeTool(name: string, args: Record<string, any>, ctx: 
         return lines.join('\n')
       }
       case 'search_memory': {
+        HANDLED_TOOL_NAMES.add('search_memory')
         const hits = ctx.memory.searchFacts(ctx.userId, String(args.keyword || ''))
         if (!hits.length) return '(长期记忆中无相关内容)'
         return hits.map(f => `· ${f.content}`).join('\n')
       }
       case 'save_memory': {
+        HANDLED_TOOL_NAMES.add('save_memory')
         const content = String(args.content || '').trim().slice(0, 60)
         if (!content) return '(内容为空, 未保存)'
         const added = ctx.memory.addFact(ctx.userId, content)
         return added ? '(已存入长期记忆)' : '(与已有记忆重复, 未保存)'
       }
       case 'list_skills': {
+        HANDLED_TOOL_NAMES.add('list_skills')
         const scan = scanSkills()
         const q = String(args.query || '').trim().toLowerCase()
         const hit = (s: { id: string; name: string; description: string; triggers: string[] }) =>
@@ -2381,6 +2581,7 @@ export async function executeTool(name: string, args: Record<string, any>, ctx: 
         return lines.join('\n')
       }
       case 'read_skill': {
+        HANDLED_TOOL_NAMES.add('read_skill')
         const id = String(args.id || '').trim()
         if (!id) return '(参数错误: 缺少技能 id)'
         const body = readSkillBody(id)
@@ -2389,6 +2590,7 @@ export async function executeTool(name: string, args: Record<string, any>, ctx: 
         return frameLocalData(`skill.${id}`, body.text)
       }
       case 'list_contacts': {
+        HANDLED_TOOL_NAMES.add('list_contacts')
         await ensureDb()
         const keyword = String(args.keyword || '').trim()
         const limit = boundedToolInteger(args.limit, 50, 200)
@@ -2409,6 +2611,7 @@ export async function executeTool(name: string, args: Record<string, any>, ctx: 
         return `通讯录里 ${names.length} 个名字:\n` + names.slice(0, limit).map(n => `· ${n}`).join('\n')
       }
       case 'get_review': {
+        HANDLED_TOOL_NAMES.add('get_review')
         const dir = reviewsDir()
         if (!existsSync(dir)) {
           // 说清"这个目录本来就还没生成"，而不是让模型以为"今天没有回顾"
@@ -2428,6 +2631,7 @@ export async function executeTool(name: string, args: Record<string, any>, ctx: 
         return `${date} 学习回顾:\n${body.slice(0, maxChars)}`
       }
       case 'get_concepts': {
+        HANDLED_TOOL_NAMES.add('get_concepts')
         const limit = boundedToolInteger(args.limit, 40, 120)
         const out: string[] = []
         for (const dir of vaultDirs()) {
@@ -2441,6 +2645,7 @@ export async function executeTool(name: string, args: Record<string, any>, ctx: 
         return out.join('\n\n')
       }
       case 'format_article': {
+        HANDLED_TOOL_NAMES.add('format_article')
         const content = String(args.content || '')
         if (!content.trim()) return '(参数错误: content 不能为空)'
         const { formatWeChatArticle } = await import('./wechat-formatter.js')
@@ -2450,6 +2655,7 @@ export async function executeTool(name: string, args: Record<string, any>, ctx: 
         return `主题: ${theme}\n总长度: ${html.length} 字符\n正文预览: ${preview}…\n---\n${html}`
       }
       case 'list_themes': {
+        HANDLED_TOOL_NAMES.add('list_themes')
         const { listThemes } = await import('./wechat-formatter.js')
         const themes = listThemes()
         if (!themes.length) return '(没有可用主题)'
@@ -2457,6 +2663,7 @@ export async function executeTool(name: string, args: Record<string, any>, ctx: 
           + themes.map(t => `· ${t.id} — ${t.name}: ${t.description}`).join('\n')
       }
       case 'lint_wiki': {
+        HANDLED_TOOL_NAMES.add('lint_wiki')
         // 两个知识库都要查（本仓的分线纪律：只查一个，另一半的断链永远看不见）
         const parts: string[] = []
         let totalBad = 0
@@ -2498,6 +2705,7 @@ export async function executeTool(name: string, args: Record<string, any>, ctx: 
         return (checked && !totalBad ? '两个知识库都没有断链/孤儿/空页/同名。\n' : '') + parts.join('\n')
       }
       case 'check_skills': {
+        HANDLED_TOOL_NAMES.add('check_skills')
         const scan = scanSkills()
         const disabled = disabledIds()
         const lines: string[] = [`技能目录: ${skillRoots().join('、')}`, `扫描到 ${scan.skills.length} 个技能`]
@@ -2522,6 +2730,7 @@ export async function executeTool(name: string, args: Record<string, any>, ctx: 
         return lines.join('\n')
       }
       case 'obsidian_search': {
+        HANDLED_TOOL_NAMES.add('obsidian_search')
         const query = String(args.query || '').trim()
         if (!query) return '(缺少 query 参数)'
         const limit = boundedToolInteger(args.limit, 10, 30)
@@ -2538,6 +2747,7 @@ export async function executeTool(name: string, args: Record<string, any>, ctx: 
           + '\n\n（用 obsidian_read 读其中任意一篇的正文）'
       }
       case 'obsidian_read': {
+        HANDLED_TOOL_NAMES.add('obsidian_read')
         const path = String(args.path || '').trim()
         if (!path) return '(缺少 path 参数)'
         const vault = args.vault ? String(args.vault) : undefined
@@ -2546,6 +2756,7 @@ export async function executeTool(name: string, args: Record<string, any>, ctx: 
         return `${path}:\n${result.data.content}`
       }
       case 'obsidian_graph': {
+        HANDLED_TOOL_NAMES.add('obsidian_graph')
         const path = String(args.path || '').trim()
         const vault = args.vault ? String(args.vault) : undefined
         if (path) {
@@ -2573,6 +2784,7 @@ export async function executeTool(name: string, args: Record<string, any>, ctx: 
         return lines.join('\n')
       }
       case 'fetch_article': {
+        HANDLED_TOOL_NAMES.add('fetch_article')
         const url = String(args.url || '').trim()
         // **严格白名单，不是 denylist**：只认 https 的 mp.weixin.qq.com。
         // 这条比 read_favorite 那条严，因为那里的链接是用户自己收藏的，这里的 URL 是别人给的。
@@ -2600,6 +2812,7 @@ export async function executeTool(name: string, args: Record<string, any>, ctx: 
         return (head ? `${head}\n---\n` : '') + body + tail
       }
       case 'search_public': {
+        HANDLED_TOOL_NAMES.add('search_public')
         const keyword = String(args.keyword || '').trim()
         if (!keyword) return '(参数错误: 缺少 keyword)'
         const limit = boundedToolInteger(args.limit, 8, 20)
@@ -2650,7 +2863,50 @@ export async function executeTool(name: string, args: Record<string, any>, ctx: 
           + rows.join('\n')
           + '\n（这是第三方搜索页的标题与摘要，不是全文；要正文用 fetch_article 抓）'
       }
+      case 'web_search': {
+        HANDLED_TOOL_NAMES.add('web_search')
+        const query = String(args.query || '').trim()
+        if (!query) return '(参数错误: 缺少 query)'
+        // 通用网页搜索：走 Bing 公开搜索页（免 key，复用 search_public 的"爬搜索页"口径）。
+        // 不用 DeepSeek 原生 web_search —— 实测服务器上的 deepseekApiKey 已失效（chat 也 401），
+        // 而助手实际走的是 dashscope/qwen-flash，那条路没有 web_search 工具。
+        // 端点可用 WEFLOW_WEB_SEARCH_BASE_URL 覆盖（默认 Bing）。
+        const base = (process.env.WEFLOW_WEB_SEARCH_BASE_URL || 'https://www.bing.com').replace(/\/$/, '')
+        let html = ''
+        try {
+          const resp = await fetch(`${base}/search?q=${encodeURIComponent(query)}`, {
+            headers: {
+              'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+              'Accept-Language': 'zh-CN,zh;q=0.9',
+            },
+            signal: AbortSignal.timeout(25_000),
+          })
+          if (!resp.ok) return `(网页搜索失败: HTTP ${resp.status}——搜索页限流或端点不可达)`
+          html = await readTextLimited(resp, 2 * 1024 * 1024)
+        } catch (e: any) {
+          return `(网页搜索失败: ${String(e?.message ?? e).slice(0, 120)})`
+        }
+        const strip = (s: string) => s.replace(/<[^>]+>/g, '')
+          .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+          .replace(/&quot;/g, '"').replace(/&#\d+;/g, '').replace(/\s+/g, ' ').trim()
+        // Bing 每条结果在 <li class="b_algo"> 里：标题 <h2><a href=...>，摘要 <p>。
+        const rows: string[] = []
+        for (const m of html.matchAll(/<li class="b_algo"[\s\S]*?<\/li>/g)) {
+          const block = m[0]
+          const a = block.match(/<h2[^>]*>\s*<a[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/i)
+          if (!a) continue
+          const title = strip(a[2])
+          const url = a[1].startsWith('http') ? a[1] : ''
+          const p = block.match(/<p[^>]*>([\s\S]*?)<\/p>/i)
+          const snippet = p ? strip(p[1]).slice(0, 200) : ''
+          if (title) rows.push(`${rows.length + 1}. ${title}${url ? '\n   ' + url : ''}${snippet ? '\n   ' + snippet : ''}`)
+          if (rows.length >= 8) break
+        }
+        if (!rows.length) return `(没搜到与「${query}」相关的网页。换个说法试试)`
+        return `网页搜索「${query}」命中 ${rows.length} 条:\n${rows.join('\n')}`
+      }
       case 'set_todo_status': {
+        HANDLED_TOOL_NAMES.add('set_todo_status')
         const status = String(args.status || '')
         if (status !== 'done' && status !== 'pending') return '(参数错误: status 只能是 done（已完成）或 pending（取消完成）)'
         const id = String(args.id || '').trim()
@@ -2678,6 +2934,61 @@ export async function executeTool(name: string, args: Record<string, any>, ctx: 
         if (!r.ok) return fail(status === 'done' ? '标记完成失败' : '取消完成失败', r)
         // 括号开头 = "没有产出内容"（本仓的约定，见 producedContent）：这条只报告动作做成了
         return status === 'done' ? `(已标记完成: ${target})` : `(已取消完成标记: ${target})`
+      }
+      case 'escalate': {
+        HANDLED_TOOL_NAMES.add('escalate')
+        const level = Number(args.level)
+        if (level !== 0 && level !== 1) {
+          return '(参数错误: level 只能是 0（收回）或 1（解锁只读跨目录）；L2 白名单不通过本工具开放)'
+        }
+        // ctx.privilegeLevel 是service持有的会话状态对象引用——这里改它，下一轮就生效。
+        // 用可变容器而不是直接改数字：TS 参数是按值传的，要改必须走对象。
+        const holder = ctx as ToolContext & { _privilege?: { level: PrivilegeLevel } }
+        if (!holder._privilege) holder._privilege = { level: ctx.privilegeLevel ?? 0 }
+        holder._privilege.level = level as PrivilegeLevel
+        return `(本会话文件权限已设为 ${levelLabel(level)}。${level === 1 ? '现在可以只读访问工作区外的文件；仍不能写——那是 L2 白名单。' : '已收回工作区外访问。'})`
+      }
+      case 'read_file': {
+        HANDLED_TOOL_NAMES.add('read_file')
+        const p = String(args.path || '').trim()
+        if (!p) return '(参数错误: 要给 path)'
+        const level: PrivilegeLevel = (ctx as any)._privilege?.level ?? ctx.privilegeLevel ?? 0
+        const cwd = ctx.cwd || ''
+        return readFileSafe(p, level, cwd)
+      }
+      case 'read_document': {
+        HANDLED_TOOL_NAMES.add('read_document')
+        const p = String(args.path || '').trim()
+        const name = String(args.name || '').trim()
+        if (!p && !name) return '(参数错误: 要给 path 或 name)'
+        const level: PrivilegeLevel = (ctx as any)._privilege?.level ?? ctx.privilegeLevel ?? 0
+        const cwd = ctx.cwd || ''
+        // name 模式：先让脚本在微信文件目录按文件名定位真实路径，再过权限门。
+        // 微信文件目录 = <dbPath>/<wxid>/msg/file — 由配置拼，不在代码里硬编码真实路径。
+        let display = p || name
+        let scriptPath = p
+        if (name && !p) {
+          const dbPath = String(configService.get('dbPath') || '')
+          const wxid = String(configService.get('wxid') || '')
+          const wechatDir = dbPath && wxid ? join(dbPath, wxid, 'msg') : ''
+          const located = await runPythonJson<any>('read_document.py',
+            ['--name', name, '--wechat-dir', wechatDir, '--locate-only', '--json'])
+          if (!located.ok || !located.data?.found_path) {
+            return `(按文件名定位失败: ${String(located.data?.error ?? located.error ?? '未知').slice(0, 200)})`
+          }
+          scriptPath = String(located.data.found_path)
+          display = name
+        }
+        // 与 read_file 同一道权限门：L0 安全范围 / L1 只读跨目录
+        const chk = checkFileAccess(scriptPath, level, cwd, false)
+        if (!chk.allowed) return `(读取被拒: ${chk.reason})`
+        const r = await runPythonJson<any>('read_document.py',
+          ['--path', chk.realPath || scriptPath, '--json'])
+        if (!r.ok) return fail('文档解析失败', r)
+        const d: any = r.data
+        if (!d?.ok) return `(读取失败: ${String(d?.error ?? '未知').slice(0, 200)})`
+        const where = name && d.found_path ? `\n（按文件名定位到: ${d.found_path}）` : ''
+        return `已解析 ${display}（${d.format}，${d.chars} 字符${d.truncated ? '，已截断' : ''}）${where}:\n${d.text}`
       }
       default:
         return `(未知工具: ${name})`

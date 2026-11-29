@@ -141,8 +141,10 @@ test('list_sessions 查不到会话时如实说，而不是回一个空串', asy
 })
 
 test('越界的 limit 变成一句可读的参数错误，而不是悄悄用默认值', async () => {
-  assert.equal(await run('list_sessions', { limit: 999 }), '(参数错误: limit 必须是 1-30 的整数)')
-  assert.equal(await run('list_sessions', { limit: 'abc' }), '(参数错误: limit 必须是 1-30 的整数)')
+  // 上限 2026-11-24 从 30 放到 60：真实会话常常超过 30，超出的那些模型永远看不到，
+  // 于是它会据"列表里没有"断言"这个会话不存在"（第五轮实测）。
+  assert.equal(await run('list_sessions', { limit: 999 }), '(参数错误: limit 必须是 1-60 的整数)')
+  assert.equal(await run('list_sessions', { limit: 'abc' }), '(参数错误: limit 必须是 1-60 的整数)')
 })
 
 // ---------------------------------------------------------------- get_messages
@@ -176,12 +178,17 @@ test('get_messages：只有 wxid、没有名字时退回「对方」，不把标
 })
 
 test('严格模式下第三方聊天正文不出境：正文被替换成字节数说明', async () => {
+  // 出厂默认已改为 balanced，测 strict 必须显式设
+  const realGet = configService.get.bind(configService)
+  ;(configService as any).get = (k: string) => (k === 'assistantPrivacy' ? 'strict' : realGet(k))
   svc.listSessions = async () => ([{ displayName: '甲', username: 'wxid_a' }])
   svc.getMessages = async () => ([{ createTime: 1758000000, isSend: false, senderUsername: '甲', content: '这是正文' }])
-  const out = await run('get_messages', { contact: '甲' })
+  try {
+    const out = await run('get_messages', { contact: '甲' })
 
-  assert.doesNotMatch(out, /这是正文/, '严格模式下正文不许出现在工具结果里')
-  assert.match(out, /\[内容4字已按严格模式屏蔽\]/)
+    assert.doesNotMatch(out, /这是正文/, '严格模式下正文不许出现在工具结果里')
+    assert.match(out, /\[内容4字已按严格模式屏蔽\]/)
+  } finally { (configService as any).get = realGet }
 })
 
 test('图片消息带可点开的句柄，strict 模式下不带（不摆出工具必定拒绝的东西）', async () => {
@@ -461,7 +468,9 @@ test('search_knowledge 找不到时说清是哪个范围没收录', async () => 
   const out = await run('search_knowledge', { keyword: '绝不存在的概念xyzzy' })
   // 夹具在 ⇒ 一定走"搜过、但这一条线里没有"那一支（以前写的是"与环境无关的那部分"，
   // 可它其实两只脚都踩在开发机上：CI 没有 output/wechat-vault，于是走了另一支、报红）
-  assert.match(out, /^\(文章线没收录「绝不存在的概念xyzzy」, 这一趟看了 \d+ 个概念页；`line: 'all'` 可以连另一条线一起搜\)$/, out)
+  // 配了 dashscope key 时概念页没命中会走语义兜底（返回"概念页里没有…文章原文里找到/没找到"）；
+  // 没配 key（CI 夹具）时仍是原来的"没收录"文案。两种都是诚实回答，都接受。
+  assert.ok(/文章线没收录「绝不存在的概念xyzzy」|概念页里没有「绝不存在的概念xyzzy」/.test(out), out)
   // **范围要写在里面**：只写"知识库未收录"会被读成"整个知识库都没有"，
   // 而它其实只是"这一条线里没有"（默认只搜文章线，两条线是分开的）
   assert.ok(/文章线/.test(out), `该说明搜的是哪条线：${out}`)
@@ -519,12 +528,17 @@ test('工具内部抛错时返回可读失败，且**带上真正的原因**，�
 })
 
 test('失败原因走的是 privacyGate 那一条路（邮箱这类 PII 会被打码）', async () => {
+  // 出厂默认已改为 open，测脱敏行为要显式设 balanced
+  const realGet = configService.get.bind(configService)
+  ;(configService as any).get = (k: string) => (k === 'assistantPrivacy' ? 'balanced' : realGet(k))
   // 注意 privacyGate 脱敏的是电话/证件/邮箱/密钥/链接，**不含文件路径**——
   // 别拿路径当例子，那会让这条用例测的是"路径该不该脱敏"（不是它的职责）。
   svc.listSessions = async () => { throw new Error('校验失败: 联系 someone@example.com') }
-  const out = await run('list_sessions', {})
-  assert.match(out, /^\(/, '仍以括号起头')
-  assert.doesNotMatch(out, /someone@example\.com/, '异常里的邮箱要被打码，不能原样透传给模型')
+  try {
+    const out = await run('list_sessions', {})
+    assert.match(out, /^\(/, '仍以括号起头')
+    assert.doesNotMatch(out, /someone@example\.com/, '异常里的邮箱要被打码，不能原样透传给模型')
+  } finally { (configService as any).get = realGet }
 })
 
 test('工具执行结果永远是字符串（主循环会把它塞进 messages）', async () => {
@@ -722,11 +736,14 @@ test('search_semantic：要聊天线时才给 --line chat', async () => {
 })
 
 test('search_semantic：严格模式下片段被遮罩', async () => {
+  // 出厂默认已改为 balanced，测 strict 行为必须显式设（不再依赖默认值）
+  const realGet = configService.get.bind(configService)
+  ;(configService as any).get = (k: string) => (k === 'assistantPrivacy' ? 'strict' : realGet(k))
   stubScript(semanticPayload([{ title: 't', score: 0.5, text: '第三方正文内容' }]))
   try {
     const out = await run('search_semantic', { query: 'x' })
     assert.doesNotMatch(out, /第三方正文内容/)
-  } finally { bridge.setScriptRunner(null) }
+  } finally { bridge.setScriptRunner(null); (configService as any).get = realGet }
 })
 
 test('search_semantic：默认不带 --with-text（正文是"用户要了才给"）', async () => {
@@ -760,13 +777,15 @@ test('search_semantic：with_text:true 时转发 --with-text 1500，并把正文
 })
 
 test('search_semantic：with_text 下正文同样过遮罩（它也是进模型的东西）', async () => {
+  const realGet = configService.get.bind(configService)
+  ;(configService as any).get = (k: string) => (k === 'assistantPrivacy' ? 'strict' : realGet(k))
   stubScript(semanticPayload([
     { title: 't', score: 0.5, text: '片段', fullText: '第三方正文内容' },
   ]))
   try {
     const out = await run('search_semantic', { query: 'x', with_text: true })
     assert.doesNotMatch(out, /第三方正文内容/)
-  } finally { bridge.setScriptRunner(null) }
+  } finally { bridge.setScriptRunner(null); (configService as any).get = realGet }
 })
 
 test('search_semantic：with_text 但脚本没给 fullText 时退回片段（不许给空的）', async () => {
@@ -1483,8 +1502,10 @@ test('draft_reply：给脚本的是按时间正序、带方向标签的对话，
 })
 
 test('draft_reply：strict 下拒绝，而且一个脚本都不调（正文压根不出境）', async () => {
-  // 这个文件默认就是 strict（configService 的默认值），所以这里不覆盖配置。
+  // 出厂默认已改为 balanced，测 strict 的拒绝行为必须显式设 strict。
   // 拒绝的理由要落在"正文不出境 vs 起草必须出境"这对矛盾上，并给出两条出路。
+  const realGet = configService.get.bind(configService)
+  ;(configService as any).get = (k: string) => (k === 'assistantPrivacy' ? 'strict' : realGet(k))
   draftWorld()
   const calls = stubScript(JSON.stringify(DRAFT_OK))
   try {
@@ -1493,7 +1514,7 @@ test('draft_reply：strict 下拒绝，而且一个脚本都不调（正文压�
     assert.match(out, /^\(当前隐私模式是 strict/)
     assert.match(out, /assistantPrivacy balanced/)
     assert.match(out, /weflow-cli draft/)
-  } finally { bridge.setScriptRunner(null) }
+  } finally { bridge.setScriptRunner(null); (configService as any).get = realGet }
 })
 
 test('draft_reply：本机推理引擎也不是起草的免死金牌（这条出境的是脚本自己的远程调用）', async () => {
