@@ -6,11 +6,13 @@ description: >
   语义搜索知识库与聊天、提取待办、查微信读书书架与笔记、关系分析（谁在等我回话/关系温度/
   欠账清单/生意线索/那年今日/共同群与引荐人）、带引用的问答、公众号观点时间线、红包转账流水、
   媒体文件精确定位、聊天证据包固化、读本地文档（Word/Excel/PPT/PDF/HTML）、联网搜索、
-  检查与修复助手记忆、接 MCP 到编辑器。
+  检查与修复助手记忆、导出联系人头像与表情包、查共同群成员、Obsidian 知识库检索、
+  把会话/收藏/文章/PDF 整理成知识卡、接 MCP 到编辑器。
   触发词：微信、WeChat、weflow、聊天记录、聊天导出、聊天搜索、聊天分析、消息记录、
-  公众号、公众号日报、订阅号、收藏、朋友圈、知识库、语义检索、待办、微信读书、
+  微信群、群成员、群聊、公众号、公众号日报、订阅号、收藏、朋友圈、聊天图片、聊天文件、
+  头像、红包、转账、知识库、语义检索、待办、待办清单、微信读书、读书笔记、
   关系分析、共同群、引荐人、证据包、引用转发、读文档、读文件、Word、Excel、PPT、PDF、
-  联网搜索、网页搜索、助手记忆、记忆修复。
+  联网搜索、网页搜索、助手记忆、记忆修复、Obsidian、笔记、知识卡。
 ---
 
 # weflow-cli
@@ -20,47 +22,52 @@ description: >
 
 ## 何时使用
 
-出现下列意图时使用本技能：
+出现下列意图时使用本技能。**这是入口索引**：命令按用途分组，
+每条的完整选项见 `references/commands.md`。
 
-| 意图 | 入口命令 |
+| 意图 | 命令 |
 |---|---|
-| 想知道**和某人说了什么** | `messages <talker>` |
-| 想要一份**聊天记录存档** | `export <talker> <格式>` |
-| 想看**最近有哪些会话** | `sessions` |
-| 想查**某人的 wxid** | `contacts -k <关键词>` |
-| 想找**收藏里的文章** | `fav list` |
-| 想看**公众号最近推了什么** | `daily` / `daily-stats` |
-| 想**在全部聊天里找某个话题** | `search <query> --line chat` |
-| 想**问一句带引用的**（结论挂原话） | `ask <question>` |
-| 想知道**谁在等我回话** | `awaiting` |
-| 想看**关系在变冷还是变热** | `bonds` |
-| 想查**我答应过谁什么、做了没有** | `promises` |
-| 想看**共同在哪些群 / 谁能引荐** | `network` |
-| 想看**某号历次说法的时间线** | `timeline --source <名>` |
-| 想看**红包转账流水** | `ledger` |
-| 想**提取待办** | `todos extract` |
-| 想找**某个图片/文件在哪** | `media --md5 <前缀>` |
-| 想**固化证据** | `evidence <talker>` |
-| 想看**朋友圈** | `sns timeline` |
-| 想看**微信读书** | `weread shelf` / `weread notes` |
-| 想**检查或修复助手的记忆**（摘要被污染、事实核验、重算摘要） | `assistant memory --user <id>` |
-| 想**读一个本地文档**（Word/Excel/PPT/PDF/HTML） | `panel --ask`（助手侧有 `read_document` 工具） |
-| 想**联网查资料** | `panel --ask`（助手侧有 `web_search` 工具） |
-| 想**列出/体检本机技能包** | `skill list` / `skill check` |
-| 想把 **weflow-cli 接进 MCP 客户端** | `mcp-config` |
+| **查聊天**：谁在聊、聊了什么、某人 wxid、群成员、头像、未读 | `sessions` `messages` `contacts` `contact-schema` `avatar` `extras` `sync` `cache` |
+| **收藏 / 朋友圈 / 媒体**：收藏的文章、朋友圈动态、图片文件在哪 | `fav` `sns` `media` `ledger` |
+| **收藏 / 朋友圈 / 媒体**：收藏的文章、朋友圈动态、图片文件在哪 | `fav` `sns` `media` `ledger` |
+| **导出存档**：聊天记录、批量导出、图片视频、表情包、证据包 | `export` `export-batch` `media-export` `emoji` `evidence` `evidence-review` |
+| **搜索与问答**：按意思找、按字面找、带引用的答案、RAG | `search` `chat` `ask` `search-index` |
+| **关系洞察**：谁在等我回话、关系冷热、欠账、线索、那年今日、共同群 | `awaiting` `bonds` `promises` `leads` `today` `network` `timeline` |
+| **知识库**：概念页、Obsidian、笔记成卡、端到端流水线 | `wiki` `vault` `obsidian` `pipeline` `chat-notes` `fav-notes` `article-notes` `pdf-notes` `user-notes` |
+| **公众号**：日报、推送统计、本地阅读器 | `daily` `daily-stats` `daily-server` |
+| **微信读书**：书架、笔记划线、统计、书评 | `weread` |
+| **待办**：提取、清单、标记完成 | `todos` |
+| **助手与 Agent**：记忆修复、面板问答、场景、技能包、插件、评测 | `assistant` `panel` `scene` `skill` `plugin` |
+| **统计报告**：月报、年报、消费报告、学习回顾、判断层 | `report` `annual-report` `chat-stats` `review` `decide` `replay` |
+| **环境与权限**：体检、初始化、密钥、配置、登录、收发、黑白名单、审计 | `check` `setup` `init` `dbkey` `scan` `capture-passphrase` `config` `login-wechat` `logout-wechat` `send` `listen` `whitelist` `blacklist` `audit` `import` |
+| **接入**：MCP 配置、能力清单 | `mcp-config` `capabilities` |
 
 **不用于**：代替用户发送消息（除非用户明确要求且用 `draft --pick N --send`）、
 访问他人账号数据、绕过设备权限。
 
-## 两条路：CLI 命令，还是问助手
+### 助手侧还有 39 个工具（CLI 没有对应命令）
 
-weflow-cli 有两套能力，**不要混用**：
+微信里的助手有一整套工具面，**CLI 命令里没有对应物**——要它们就用 `panel --ask`。
+完整清单见 `references/assistant-tools.md`；最常用的一组：
+
+| 类别 | 工具 |
+|---|---|
+| 查数据 | `list_sessions` `get_messages` `list_contacts` `look_at_image` `get_sns` `get_weread` `get_todos` `get_daily_report` |
+| 搜与读 | `search_chats`（字面） `search_semantic`（按意思） `search_knowledge` `read_document`（本地 Word/Excel/PPT/PDF/HTML） `read_file` `web_search` |
+| 动作 | `draft_reply`（**只起草，绝不发送**） `set_todo_status` `save_memory` `search_memory` |
+| 知识库 | `get_concepts` `lint_wiki` `obsidian_search` `obsidian_read` |
+| 技能 | `list_skills` `read_skill` `check_skills` |
+
+> 工具面**随本机配置变化**（没配 embedding key 就没有语义检索）。
+> 查实际可用：`weflow-cli capabilities --json`。
+> 助手侧的命令名是 `mcp__weflow-cli__<工具名>`。
+
+## 两条路：CLI 命令，还是问助手
 
 | 你要做的事 | 走哪条路 | 为什么 |
 |---|---|---|
 | 查会话、导聊天记录、搜收藏、跑分析、读微信数据 | **CLI 命令** | 直接、可脚本化、只读、无推理成本 |
-| **读一个本地文档**（Word/Excel/PPT/PDF/HTML） | **`panel --ask`** | 只有助手有 `read_document` 工具，**CLI 没有对应命令** |
-| **联网搜资料** | **`panel --ask`** | 只有助手有 `web_search` 工具，**CLI 没有对应命令** |
+| **读一个本地文档**、**联网搜资料** | **`panel --ask`** | 只有助手有 `read_document` / `web_search`，**CLI 没有对应命令** |
 | 语义检索、带引用的问答 | CLI `search` / `ask`，或 `panel --ask` | CLI 版只出检索结果；助手版会综合成答案 |
 
 **判断口诀**：要**数据**就用 CLI；要**答案**、要**读外部文件**、要**联网**，就问助手。
@@ -78,10 +85,6 @@ weflow-cli panel --ask "帮我看看这个 Excel 里的销售数据" --yes --jso
 - 输出：`{success, status, reply}`。`reply` 是助手的答复原文。
 - **失败时 `reply` 里是「❌ 大脑暂时离线: ...」**——那是助手侧的报错，
   不是你的问题，按 `references/troubleshooting.md` 的「助手不回话」一节查。
-
-> 助手侧的工具面**随本机配置变化**：没配 embedding key 就没有语义检索，
-> 没装 `read_document` 的依赖就读不了 Word/Excel。这些是**助手**的能力，不是 CLI 的——
-> `capabilities --json` 的 `read` 段只列 CLI 侧的命令。
 
 ### 本机技能包（`skill list`）
 
@@ -142,16 +145,11 @@ weflow-cli <命令> [子命令] [参数] [选项]
 
 ### 写操作的两段式确认
 
-**只读命令**（`sessions` `messages` `contacts` `contact-schema` `fav list` `sns timeline/users/stats`
-`bonds` `today` `network` `promises` `leads` `media` `ledger` `daily-stats` `todos list`
-`check` `capabilities` `wiki lint` `obsidian *` `skill *` `audit list/stats`
-`whitelist list` `blacklist list` `scan` `extras`）→ 可直接执行。
-
-**写操作**（`export` `export-batch` `fav export` `evidence` `emoji export` `media-export`
-`todos done/undone/rm` `config set` `daily` `daily favorites *` `search-index`
-`wiki compile` `vault *` `import qchat` `assistant start/stop` `login-wechat`
-`panel --ask`）→
+**只读命令**（不写盘、不联网、不调模型）→ 可直接执行。
+**写操作**（产出文件、改配置、联网、调模型）→
 **先预览，把预览结果告诉用户，得到确认后再执行**。这是工具内建的约定，不要跳过。
+
+> 哪些是只读、哪些是写：`references/commands.md` 每行都有**标记列**（只读／写盘／联网／Key）。
 
 > **不是每个写命令都有 `--dry-run`。** 大多数有（`daily` `search-index` `wiki compile`
 > `todos done` `media-export` 等），但 `export` / `export-batch` / `fav export` **没有**——
@@ -175,18 +173,16 @@ stdout 本身是干净的 JSON——**不要把 stderr 合并进 stdout 去解�
 
 ### 常见返回结构（实测）
 
-不同命令的 JSON 形状不一样，别想当然：
+不同命令的 JSON 形状不一样，**别想当然**。最容易踩的四个：
 
-| 命令 | 形状 | 注意 |
-|---|---|---|
-| `sessions` | `{success, sessions[]}` | `-n` 取最近优先的前 N 个（2026-11-23 起生效；旧版返回全部） |
-| `messages` | `{success, talker, messages[]}` | `createTime` 是**秒级**，`new Date(createTime * 1000)`；`isSend` 区分"我"和对方 |
-| `contacts` | `{success, contacts[]}` | `-n` 生效。字段 `username`（可直接当 talker 传）+ `displayName` |
-| `fav list` | `{success, favorites[], total}` | **没有 `title` 字段**；字段是 `local_id`/`server_id`/`type`/`type_name`/`update_time`/`from_user`/`chat_name`，正文不在列表里 |
-| `bonds` | `{success, counts, cooling[], heating[], onlyWechat[], suspectService[], dropped[]}` | **分组结构不是数组**；另含 `readsLocalData`/`invokesAI`/`writesFiles` 三个布尔，说明安全边界 |
-| `capabilities` | `{schema, version, agentVersion, compatibility, read, primitives, workflows, safety}` | `safety.mcpDefaultReadOnly` 是 `false`——**MCP 默认不是只读**；`agentVersion` 是助手自己的版本号（与 npm 包版本解耦） |
-| `panel --ask` | `{success, status, reply}` | `status` 是 `replied`；**`reply` 里可能是「❌ 大脑暂时离线」**——那是助手侧报错，要照实转述 |
-| `assistant status` | `{success, daemonRunning, aiConfigured, privacyMode, memoryBucket, panelPort, ...}` | `daemonRunning: false` 时 `panel --ask` 会报 `PANEL_NOT_RUNNING`；`memoryBucket` 就是 `assistant memory --user` 的值 |
+| 命令 | 注意 |
+|---|---|
+| `messages` | `createTime` 是**秒级**（`new Date(createTime * 1000)`）；`isSend` 区分"我"和对方 |
+| `fav list` | **没有 `title` 字段**；字段是 `local_id`/`server_id`/`type`/`update_time`/`from_user`/`chat_name`，正文不在列表里 |
+| `bonds` | **分组结构不是数组**（`cooling[]`/`heating[]`/`onlyWechat[]`…）；另含 `readsLocalData`/`invokesAI`/`writesFiles` 三个布尔 |
+| `capabilities` | `safety.mcpDefaultReadOnly` 是 `false`——**MCP 默认不是只读**；`agentVersion` 与 npm 包版本解耦 |
+
+各命令的完整 JSON 形状见 `references/commands.md`。
 
 **昵称可能有特殊字符**（emoji、少数民族文字、组合字符），打印时注意转义，
 不要假设 `name` 是干净的中文。
@@ -215,8 +211,19 @@ stdout 本身是干净的 JSON——**不要把 stderr 合并进 stdout 去解�
 该输出里 `read.<能力>.cli` 是当前版本支持的命令路径，`mcp` 是对应 MCP 工具名，
 `safety` 段记录了哪些需要 `confirm`、哪些会写文件、哪些会调云端模型。
 
-命令详解见 `references/commands.md`，端到端配方见 `references/workflows.md`，
-报错排查见 `references/troubleshooting.md`。
+命令详解见 `references/commands.md`，助手工具见 `references/assistant-tools.md`，
+端到端配方见 `references/workflows.md`，报错排查见 `references/troubleshooting.md`。
+
+> **清单会随版本漂**——CLI 有 70+ 个顶层命令、120 个子命令，助手另有 39 个工具。
+> 命令面一变就重跑这两个脚本：
+>
+> ```bash
+> npx tsx skills/weflow-cli/scripts/gen-assistant-tools.ts   # 重新生成助手工具清单
+> npx tsx skills/weflow-cli/scripts/validate-skill-docs.ts  # 校验名字都真实存在
+> ```
+>
+> 后者会检查命令名/工具名是否存在、表格列数是否与表头一致、关键选项是否还在。
+> **文档里的名字写错，agent 会一直去调不存在的命令，而文档不会报错。**
 
 ## 合法与隐私边界
 
