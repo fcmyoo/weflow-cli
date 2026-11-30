@@ -31,6 +31,9 @@ const FILES = [
   join(SKILL, 'references', 'workflows.md'),
   join(SKILL, 'references', 'troubleshooting.md'),
   join(SKILL, 'references', 'assistant-tools.md'),
+  join(SKILL, 'references', 'learnharness.md'),
+  join(ROOT, 'learnharness-zh', 'dsh', 'SKILL.md'),
+  join(ROOT, 'learnharness-zh', 'README.md'),
 ].filter(p => {
   try { readFileSync(p, 'utf8'); return true } catch { return false }
 })
@@ -93,12 +96,55 @@ function cellCount(line: string): number {
   return cols - 1
 }
 
+/**
+ * LearnHarness 中文版（`lh`）的命令与 MCP 工具。
+ *
+ * **它不是 `weflow-cli` 的子命令**——在 `learnharness-zh/bin/lh.mjs` 里，
+ * 是个独立 CLI。早先的守卫只扫 `cli.cjs`，于是整个 `lh` 命令面在文档里
+ * 一个字没写也没人发现——**守卫自己就是漏检的根源**。
+ */
+function lhCommands(): Set<string> {
+  const src = readFileSync(join(ROOT, 'learnharness-zh', 'bin', 'lh.mjs'), 'utf8')
+  // **只取 commands 对象块内**：全文扫 `^\tname(` 会把函数体里的
+  // `out(` / `fail(` 也算进来（实测 16 个里 2 个是假的）。
+  const start = src.indexOf('const commands = {')
+  const end = src.indexOf('\n};', start)
+  const block = start >= 0 && end > start ? src.slice(start, end) : ''
+  const out = new Set<string>()
+  for (const m of block.matchAll(/^\t(?:async )?([a-z][a-z0-9]*)\(/gm)) out.add(m[1])
+  return out
+}
+
+function lhTools(): Set<string> {
+  const src = readFileSync(join(ROOT, 'learnharness-zh', 'mcp', 'server.mjs'), 'utf8')
+  const out = new Set<string>()
+  for (const m of src.matchAll(/name:\s*"([a-z_][a-z0-9_]*)"/g)) out.add(m[1])
+  return out
+}
+
+/** 文档里出现但不是命令名的词（目录名、文件名、协议名、字段名） */
+const IGNORE = new Set([
+  'read', 'write', 'list', 'get', 'set', 'image', 'contact', 'line', 'fetch', 'from', 'json',
+  'md', 'txt', 'html', 'excel', 'zip', 'raw', 'file', 'files', 'text', 'word', 'pdf', 'ppt',
+  'src', 'weflow', 'cli', 'mcp', 'tool', 'tools', 'name', 'id', 'key', 'keys', 'path', 'dir',
+  'the', 'and', 'for', 'with', 'use', 'when', 'this', 'that', 'not', 'all', 'new', 'old',
+  'ts', 'js', 'py', 'sh', 'yaml', 'yml', 'toml', 'csv', 'xml', 'sql', 'db', 'api', 'url',
+  'lh', 'bin', 'lib', 'zh', 'test', 'scripts', 'learnharness-zh', 'zh-map', 'ui-strings',
+  'smoke', 'client', 'message_update', 'turn-settled', 'error', 'ok', 'status', 'sample',
+  'sent', 'settled', 'events', 'chatid', 'base', 'timeout', 'kind', 'weak', 'goal', 'level',
+  'minutes', 'topic', 'title', 'body', 'content', 'type', 'text',
+  'node', 'zh-scan', 'zh-apply', 'server', 'dsh', 'chats',
+])
+
 function isSeparator(line: string): boolean {
   const s = line.strip ? line.strip() : line.trim()
   if (!s.startsWith('|')) return false
   const body = s.replace(/[|:\s]/g, '')
   return body.length > 0 && !/[^-]/.test(body)
 }
+
+const lhCmds = lhCommands()
+const lhToolNames = lhTools()
 
 test('skill 文档里的命令名都真实存在', () => {
   const top = topCommands()
@@ -117,7 +163,9 @@ test('skill 文档里的命令名都真实存在', () => {
         const m = /^`?([a-z][a-z0-9_-]*)`?/.exec(raw.trim())
         if (!m) continue
         const name = m[1]
+        if (IGNORE.has(name)) continue
         if (top.has(name) || allSubs.has(name) || TOOL_NAMES.has(name)) continue
+        if (lhCmds.has(name) || lhToolNames.has(name)) continue
         problems.push(`${f}:${i + 1} "${name}" 不是真实存在的命令或工具`)
       }
     }
@@ -173,6 +221,30 @@ test('skill 里提到的关键选项真实存在', () => {
     if (!h.includes(opt)) problems.push(`${cmd} 没有 ${opt} 这个选项`)
   }
   assert.deepEqual(problems, [], problems.join('\n'))
+})
+
+test('lh 的每个命令与 MCP 工具都在文档里（防漏写）', () => {
+  // 「文档里写的名字都存在」只查**写多的**，**抓不到漏写的**——
+  // README 曾漏掉整个 `lh new`，而旧守卫一声不响。
+  // 所以必须反向查：源码里有的，文档里也得有。
+  const docs = [
+    join(SKILL, 'references', 'learnharness.md'),
+    join(ROOT, 'learnharness-zh', 'dsh', 'SKILL.md'),
+  ].filter(p => { try { readFileSync(p, 'utf8'); return true } catch { return false } })
+
+  assert.ok(docs.length >= 2, 'lh 文档不存在')
+
+  const problems: string[] = []
+  for (const doc of docs) {
+    const text = readFileSync(doc, 'utf8')
+    for (const c of lhCmds) {
+      if (!text.includes(`lh ${c}`)) problems.push(`${doc}: 漏了 lh 命令 "${c}"`)
+    }
+    for (const tool of lhToolNames) {
+      if (!text.includes(tool)) problems.push(`${doc}: 漏了 MCP 工具 "${tool}"`)
+    }
+  }
+  assert.deepEqual(problems, [], `lh 文档漏写：\n${problems.join('\n')}`)
 })
 
 test('skill 的「何时使用」表覆盖了全部顶层命令', () => {

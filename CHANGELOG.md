@@ -61,6 +61,29 @@ All notable user-facing changes are recorded here. This project follows [Semanti
 
 ## Unreleased（fork 本地，未发布）
 
+- **skill 现在覆盖 LearnHarness 中文版（`lh`）——此前整套命令面一个字都没写**。
+  本仓库有**两套封装**：`weflow-cli`（管微信数据）与 `learnharness-zh/`（管学科技能）。
+  之前的 skill 只写了前者——`lh` 的 **14 个命令 + 7 个 MCP 工具**在文档里零覆盖，
+  agent 完全不知道这套东西存在。
+  **漏检的根源在守卫本身**：校验脚本只扫 `cli.cjs --help`，
+  而 `lh` 是 `learnharness-zh/bin/lh.mjs` 里的**独立 CLI**——
+  「文档里写的名字都存在」这条检查天然看不见一整套没写的东西。
+  现在：
+  - 新增 `skills/weflow-cli/references/learnharness.md`（14 个命令 + 7 个 MCP 工具
+    + SSE 事件协议 + 排错表）；
+  - 新增 `learnharness-zh/dsh/SKILL.md`——README 的目录树里承诺过这个文件，
+    **但它从未被提交过**（git 历史查无此路径），现在补上；
+  - 校验脚本与测试把 `lh` 纳入，并加了一条**反向检查**：
+    「源码里有的命令，文档里也得有」（原检查只查写多的，**抓不到漏写**）；
+  - `learnharness-zh/README.md` 的命令表补上漏掉的 `lh new`，
+    命令数口径从 11 改为 14（源码为准）。
+
+- **实测抓到 `lh` 的一个静默坑：带值的旗标必须用等号**。
+  写 `--topic 导数`（空格）不会报错，而是把 `--topic` 当成布尔真值 `true`、
+  把「导数」丢在位置参数里被忽略——**发给老师的正文变成「我想学：true」**。
+  不报错、不 exit 1，只是内容错了。已在 skill 与 README 里写明。
+
+
 - **技能目录行曾把「何时该用」整段切掉——四成技能在模型眼里等于没装**。
   技能描述是模型判断「该不该用这个技能」的唯一依据（正文要按需 `read_skill` 才读得到），
   而旧的目录行按 80 字盲切描述。本机实测 60 个技能：55 个描述超长，

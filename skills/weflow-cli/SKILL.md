@@ -1,18 +1,20 @@
 ---
 name: weflow-cli
 description: >
-  直接调用 weflow-cli 查询、导出与分析本机微信数据。用于：查微信聊天记录、按人或按群搜索消息、
-  导出聊天记录为 HTML/Excel/Markdown/JSON/TXT、生成公众号日报、检索微信收藏、查朋友圈缓存、
-  语义搜索知识库与聊天、提取待办、查微信读书书架与笔记、关系分析（谁在等我回话/关系温度/
-  欠账清单/生意线索/那年今日/共同群与引荐人）、带引用的问答、公众号观点时间线、红包转账流水、
-  媒体文件精确定位、聊天证据包固化、读本地文档（Word/Excel/PPT/PDF/HTML）、联网搜索、
-  检查与修复助手记忆、导出联系人头像与表情包、查共同群成员、Obsidian 知识库检索、
-  把会话/收藏/文章/PDF 整理成知识卡、接 MCP 到编辑器。
-  触发词：微信、WeChat、weflow、聊天记录、聊天导出、聊天搜索、聊天分析、消息记录、
-  微信群、群成员、群聊、公众号、公众号日报、订阅号、收藏、朋友圈、聊天图片、聊天文件、
-  头像、红包、转账、知识库、语义检索、待办、待办清单、微信读书、读书笔记、
-  关系分析、共同群、引荐人、证据包、引用转发、读文档、读文件、Word、Excel、PPT、PDF、
-  联网搜索、网页搜索、助手记忆、记忆修复、Obsidian、笔记、知识卡。
+  直接调用 weflow-cli 查询、导出与分析本机微信数据，并可调用 LearnHarness 中文版
+  （lh）做学科技能。用于：查微信聊天记录、按人或按群搜索消息、
+  导出聊天记录为 HTML/Excel/Markdown/JSON/TXT、生成公众号日报、检索微信收藏、查朋友圈、
+  语义搜索知识库与聊天、提取待办、微信读书书架与笔记、关系分析（谁在等我回话/关系温度/
+  欠账清单/生意线索）、带引用的问答、公众号观点时间线、红包转账流水、
+  媒体文件定位、聊天证据包固化、读本地文档（Word/Excel/PPT/PDF/HTML）、联网搜索、
+  修复助手记忆、头像与表情包、Obsidian 知识库检索、
+  把会话/收藏/文章/PDF 整理成知识卡、接 MCP。
+  触发词：微信、WeChat、weflow、聊天记录、聊天导出、聊天搜索、聊天分析、
+  微信群、群成员、公众号、订阅号、收藏、朋友圈、聊天图片、聊天文件、
+  头像、红包、转账、知识库、语义检索、待办清单、微信读书、读书笔记、
+  关系分析、共同群、引荐人、证据包、引用转发、读文档、Word、Excel、PPT、PDF、
+  联网搜索、助手记忆、记忆修复、Obsidian、笔记、知识卡、
+  LearnHarness、lh、学一个知识点、错题本、复习、练习题、开课。
 ---
 
 # weflow-cli
@@ -29,7 +31,6 @@ description: >
 |---|---|
 | **查聊天**：谁在聊、聊了什么、某人 wxid、群成员、头像、未读 | `sessions` `messages` `contacts` `contact-schema` `avatar` `extras` `sync` `cache` |
 | **收藏 / 朋友圈 / 媒体**：收藏的文章、朋友圈动态、图片文件在哪 | `fav` `sns` `media` `ledger` |
-| **收藏 / 朋友圈 / 媒体**：收藏的文章、朋友圈动态、图片文件在哪 | `fav` `sns` `media` `ledger` |
 | **导出存档**：聊天记录、批量导出、图片视频、表情包、证据包 | `export` `export-batch` `media-export` `emoji` `evidence` `evidence-review` |
 | **搜索与问答**：按意思找、按字面找、带引用的答案、RAG | `search` `chat` `ask` `search-index` |
 | **关系洞察**：谁在等我回话、关系冷热、欠账、线索、那年今日、共同群 | `awaiting` `bonds` `promises` `leads` `today` `network` `timeline` |
@@ -41,6 +42,7 @@ description: >
 | **统计报告**：月报、年报、消费报告、学习回顾、判断层 | `report` `annual-report` `chat-stats` `review` `decide` `replay` |
 | **环境与权限**：体检、初始化、密钥、配置、登录、收发、黑白名单、审计 | `check` `setup` `init` `dbkey` `scan` `capture-passphrase` `config` `login-wechat` `logout-wechat` `send` `listen` `whitelist` `blacklist` `audit` `import` |
 | **接入**：MCP 配置、能力清单 | `mcp-config` `capabilities` |
+| **学科技能**（另一套封装 `learnharness-zh/`）：学主题、要练习题、复盘成错题本 | `lh`（见下节） |
 
 **不用于**：代替用户发送消息（除非用户明确要求且用 `draft --pick N --send`）、
 访问他人账号数据、绕过设备权限。
@@ -50,13 +52,9 @@ description: >
 微信里的助手有一整套工具面，**CLI 命令里没有对应物**——要它们就用 `panel --ask`。
 完整清单见 `references/assistant-tools.md`；最常用的一组：
 
-| 类别 | 工具 |
-|---|---|
-| 查数据 | `list_sessions` `get_messages` `list_contacts` `look_at_image` `get_sns` `get_weread` `get_todos` `get_daily_report` |
-| 搜与读 | `search_chats`（字面） `search_semantic`（按意思） `search_knowledge` `read_document`（本地 Word/Excel/PPT/PDF/HTML） `read_file` `web_search` |
-| 动作 | `draft_reply`（**只起草，绝不发送**） `set_todo_status` `save_memory` `search_memory` |
-| 知识库 | `get_concepts` `lint_wiki` `obsidian_search` `obsidian_read` |
-| 技能 | `list_skills` `read_skill` `check_skills` |
+`list_sessions` `get_messages` `search_chats`（字面搜） `search_semantic`（按意思搜）
+`read_document`（本地 Word/Excel/PPT/PDF/HTML） `draft_reply`（**只起草，绝不发送**）
+`save_memory` `obsidian_search`
 
 > 工具面**随本机配置变化**（没配 embedding key 就没有语义检索）。
 > 查实际可用：`weflow-cli capabilities --json`。
@@ -67,8 +65,7 @@ description: >
 | 你要做的事 | 走哪条路 | 为什么 |
 |---|---|---|
 | 查会话、导聊天记录、搜收藏、跑分析、读微信数据 | **CLI 命令** | 直接、可脚本化、只读、无推理成本 |
-| **读一个本地文档**、**联网搜资料** | **`panel --ask`** | 只有助手有 `read_document` / `web_search`，**CLI 没有对应命令** |
-| 语义检索、带引用的问答 | CLI `search` / `ask`，或 `panel --ask` | CLI 版只出检索结果；助手版会综合成答案 |
+| **读本地文档**、**联网搜资料**、要**综合答案** | **`panel --ask`** | 只有助手有 `read_document` / `web_search`，**CLI 没有对应命令**；CLI 的 `search`/`ask` 只出检索结果，助手会综合成答案 |
 
 **判断口诀**：要**数据**就用 CLI；要**答案**、要**读外部文件**、要**联网**，就问助手。
 
@@ -106,6 +103,23 @@ weflow-cli skill check --json         # 体检：读不出的、描述缺失的�
   比写「X 的详细说明」有用得多。
 - `skill check` 会报出**没有 description** 的技能——那种技能模型基本不会用。
 
+### 另有一套：`lh`（LearnHarness 中文版）
+
+本仓库还有**第二套封装** `learnharness-zh/`，管**学科技能**（学主题、要练习题、
+复盘成错题本）——与微信数据无关。
+
+```bash
+node learnharness-zh/bin/lh.mjs health                           # 先探活
+node learnharness-zh/bin/lh.mjs lesson --topic=导数 --level=高一  # 开课
+node learnharness-zh/bin/lh.mjs ask <chatId> "我没懂第二步"      # 接着聊
+```
+
+- **旗标值必须用等号**（`--topic=导数`）：写 `--topic 导数` 会**静默**把主题变成
+  `true`，把「我想学：true」发给老师——不报错、不退出。
+- **它需要 LearnHarness 实例在跑**（`LH_BASE_URL`，默认 `http://127.0.0.1:3000`）。
+  `health` 返回 `models:0` 可能是没配模型，**也可能是连错了服务**。
+- 14 个命令、7 个 MCP 工具、SSE 协议见 `references/learnharness.md`。
+
 ## 第 0 步：先探测，再调用
 
 **不要凭记忆猜命令。** weflow-cli 的命令面随版本变化，不同机器的初始化状态也不同。
@@ -139,9 +153,9 @@ weflow-cli <命令> [子命令] [参数] [选项]
   `export` 用 `--from`、`--to`（日期或 ISO 时间）。
 - **数量**：`messages`/`fav list` 的 `-n/--limit` 是条数；`-o/--offset` 是偏移量，用来翻页。
   `export` 的 `-n 0` 表示全量。
-- **密钥**：**不要把 API Key 放进命令行**（会进 shell 历史）。用
-  `weflow-cli config set-env <配置键> <环境变量名>` 从环境变量写入。
-  常用键：`deepseekApiKey`（摘要/起草）、`siliconflowApiKey` 或 `dashscopeApiKey`（语义检索）。
+- **密钥**：**别把 API Key 放进命令行**（会进 shell 历史）。用
+  `config set-env <配置键> <环境变量名>` 从环境变量写入（常用键 `deepseekApiKey`、
+  `siliconflowApiKey`/`dashscopeApiKey`）。
 
 ### 写操作的两段式确认
 
@@ -151,10 +165,8 @@ weflow-cli <命令> [子命令] [参数] [选项]
 
 > 哪些是只读、哪些是写：`references/commands.md` 每行都有**标记列**（只读／写盘／联网／Key）。
 
-> **不是每个写命令都有 `--dry-run`。** 大多数有（`daily` `search-index` `wiki compile`
-> `todos done` `media-export` 等），但 `export` / `export-batch` / `fav export` **没有**——
-> 它们靠 `--json` 输出机器可读结果，或用 `-n <小数量>` 先小范围试跑。
-> 不确定就先 `weflow-cli <命令> --help` 看选项。
+> **不是每个写命令都有 `--dry-run`**：`export` / `export-batch` / `fav export` **没有**——
+> 它们靠 `--json` 或 `-n <小数量>` 小范围试跑。不确定就 `weflow-cli <命令> --help`。
 
 ### 结果回传
 
@@ -163,8 +175,7 @@ weflow-cli <命令> [子命令] [参数] [选项]
   结果被截断了就要说截断，不要让用户以为看到的就是全部。
 - 读取失败时（`success: false` 或退出码非 0）**原样说明错误**，
   不要把"读取失败"说成"没有消息"。
-- 导出类命令的产物落在 `~/.weflow-cli/output/` 或 `--output` 指定处，
-  **把路径告诉用户**，并说明是什么格式。
+- 导出类命令的产物落在 `~/.weflow-cli/output/` 或 `--output` 处，**把路径告诉用户**。
 
 **解析 JSON 时注意**：Node 可能往 **stderr** 写实验性警告
 （`ExperimentalWarning: SQLite is an experimental feature`）。
@@ -208,20 +219,16 @@ stdout 本身是干净的 JSON——**不要把 stderr 合并进 stdout 去解�
 ## 能力清单
 
 **不写死**——用 `weflow-cli capabilities --json` 现场查（preflight 已包含）。
-该输出里 `read.<能力>.cli` 是当前版本支持的命令路径，`mcp` 是对应 MCP 工具名，
-`safety` 段记录了哪些需要 `confirm`、哪些会写文件、哪些会调云端模型。
+`read.<能力>.cli` 是当前版本支持的命令路径，`mcp` 是对应 MCP 工具名，
+`safety` 段记录哪些要 `confirm`、哪些写文件、哪些调云端模型。
 
 命令详解见 `references/commands.md`，助手工具见 `references/assistant-tools.md`，
-端到端配方见 `references/workflows.md`，报错排查见 `references/troubleshooting.md`。
+LearnHarness 见 `references/learnharness.md`，端到端配方见 `references/workflows.md`，
+报错排查见 `references/troubleshooting.md`。
 
-> **清单会随版本漂**——CLI 有 70+ 个顶层命令、120 个子命令，助手另有 39 个工具。
-> 命令面一变就重跑这两个脚本：
->
-> ```bash
-> npx tsx skills/weflow-cli/scripts/gen-assistant-tools.ts   # 重新生成助手工具清单
-> npx tsx skills/weflow-cli/scripts/validate-skill-docs.ts  # 校验名字都真实存在
-> ```
->
+> **清单会随版本漂**（CLI 70+ 顶层命令、120 子命令，助手另有 39 个工具）。命令面一变就重跑：
+> `npx tsx skills/weflow-cli/scripts/gen-assistant-tools.ts`（重新生成工具清单）
+> `npx tsx skills/weflow-cli/scripts/validate-skill-docs.ts`（校验名字都真实存在）
 > 后者会检查命令名/工具名是否存在、表格列数是否与表头一致、关键选项是否还在。
 > **文档里的名字写错，agent 会一直去调不存在的命令，而文档不会报错。**
 
