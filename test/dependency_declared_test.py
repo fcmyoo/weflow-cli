@@ -31,6 +31,8 @@ IMPORT_TO_PACKAGE = {
     'fitz': 'pymupdf',
     'yaml': 'pyyaml',
     'bs4': 'beautifulsoup4',
+    'docx': 'python-docx',
+    'pptx': 'python-pptx',
     'dotenv': 'python-dotenv',
     'OpenSSL': 'pyopenssl',
     'win32crypt': 'pywin32',

@@ -14,15 +14,27 @@ pycryptodome
 # 缺它们时对应命令会直接报 ImportError。
 pillow
 requests
-<<<<<<< HEAD
-
 # PDF 与图片处理：`pdf_notes.py`（PDF → 知识卡）、`export_chat_html.py`、
 # `read_image.py`、`wechat_image.py`、`wechat_emoticon.py`、`panel_frames.py`。
 # 之前没声明，装完 setup 也跑不了 pdf-notes —— 缺包时脚本自己抛 ModuleNotFoundError。
 # PyMuPDF 提供 `fitz`（新版本建议 `import pymupdf`）；Pillow 提供 `PIL`。
 PyMuPDF
-=======
+
 # 归档加密（export --zip --password）。可选：缺它时明文 ZIP 仍可用，
 # 带密码时脚本会明确报错而不是静默打成明文。复用上面已装的 pycryptodome。
 pyzipper
->>>>>>> upstream/master
+
+# 通用文档读取（`read_document.py`，助手与 `read_document` 工具的底座）：
+#   beautifulsoup4 → bs4   —— HTML 文本抽取；
+#   python-docx    → docx  —— .docx；
+#   openpyxl             —— .xlsx；
+#   python-pptx    → pptx  —— .pptx；
+#   xlrd                   —— 旧版 .xls。
+# 这五个是**函数内延迟导入**：缺哪一个，只有那类文件读不了，其余格式照常。
+# 但 `read_html` 的兜底分支（无 bs4 时走正则）只去标签、不去 <script> 内容，
+# 脚本里的源码会漏进正文 —— 所以 beautifulsoup4 实际上应当随 setup 一起装。
+beautifulsoup4
+python-docx
+openpyxl
+python-pptx
+xlrd

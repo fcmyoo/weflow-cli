@@ -36,7 +36,7 @@ def wx_pids():
             parts=line.split('","')
             if len(parts)>=2:
                 try: pids.append((int(parts[1].strip('"')),parts[0].strip('"')))
-                except: pass
+                except (ValueError,IndexError): pass
     return pids
 
 def scan(pid,deadline=150):
