@@ -23,6 +23,7 @@ import { join, basename } from 'path'
 import { homedir } from 'os'
 import { configService } from './configService.js'
 import { expandHomePath } from '../utils/pathUtils.js'
+import { clipByCodePoint, condenseForCatalogue } from '../utils/text.js'
 
 /** 技能正文一次最多交给模型多少字（`read_skill`）：足够长，又不至于把上下文吃掉 */
 export const SKILL_BODY_LIMIT = 8192
@@ -371,7 +372,7 @@ export function readSkillBody(id: string, scan: SkillScan = scanSkills()): Skill
   const truncated = text.length > SKILL_BODY_LIMIT
   return {
     ok: true,
-    text: truncated ? `${text.slice(0, SKILL_BODY_LIMIT)}\n\n…（正文过长，已截断到 ${SKILL_BODY_LIMIT} 字）` : text,
+    text: truncated ? `${clipByCodePoint(text, SKILL_BODY_LIMIT)}\n\n…（正文过长，已截断到 ${SKILL_BODY_LIMIT} 字）` : text,
     truncated,
   }
 }
@@ -383,7 +384,12 @@ export function skillCatalogueLines(scan: SkillScan = scanSkills(), limit = 40):
   const disabled = disabledIds()
   const usable = scan.skills.filter(s => skillState(s, disabled) === 'ready')
   const lines = usable.slice(0, limit).map(s => {
-    const desc = s.description.length > 80 ? `${s.description.slice(0, 80)}…` : s.description
+    // **保触发条件，不盲切**（2026-11-30 实测）：旧实现按 80 码元硬切，
+    // 60 个本机技能里 25 个的"何时该用"整段消失——而描述是模型判断
+    // 该不该用某技能的唯一依据（正文要 read_skill 才读得到），
+    // 触发条件丢了等于技能没装。现在改成 gist + 触发句的压缩。
+    // 详见 utils/text.ts 的 condenseForCatalogue。
+    const desc = condenseForCatalogue(s.description)
     return `· ${s.id}（${s.name}）：${desc || '（无描述）'}`
   })
   const hidden = usable.length - lines.length

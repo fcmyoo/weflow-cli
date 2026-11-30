@@ -42,6 +42,7 @@ import { scanSkills, skillCatalogueLines } from './assistantSkills.js'
 import { assistantScenes, parseSceneCommand, renderScene, type Scene } from './assistantScenes.js'
 import { evaluateAssistantAccess } from './assistantRouting.js'
 import { nowLine } from '../utils/dateRange.js'
+import { stripLoneSurrogates } from '../utils/text.js'
 import { resolvePanelUserId, PANEL_FALLBACK_BUCKET } from '../panel/userId.js'
 import { startPanelServer, type PanelServer } from '../panel/server.js'
 import { clearEndpoint } from '../panel/endpoint.js'
@@ -323,7 +324,21 @@ export class AssistantService {
     const allowImages = privacyGate.mode() !== 'strict' || privacyGate.isLocalInference()
     const { messages: expanded, imagesSent, imagesDropped } = toApiMessages(messages, allowImages)
     // `images` 不是 API 的字段，展平后要去掉；其余字段原样透传。
-    const payload = expanded.map(({ images, ...rest }) => rest)
+    // **内容在出站前统一清一遍孤立代理项**：system prompt 已经清过一道，但工具结果
+    // （聊天记录、收藏标题、文件内容）同样可能带半个 emoji，且它们是**外部数据**——
+    // 一个坏字符就足以让整个请求被服务端拒掉。正常文本不受影响（正则无匹配即原样返回）。
+    //
+    // 注意：**多模态的 content 是数组**（文本块 + 图片块），不能对它 `String()`——
+    // 那会把数组拍平成一串 "[object Object]"，图片直接失效。数组要逐块清洗。
+    const payload = expanded.map(({ images, ...rest }) => ({
+      ...rest,
+      content: Array.isArray(rest.content)
+        ? rest.content.map((part: any) => (
+            part && typeof part === 'object' && typeof part.text === 'string'
+              ? { ...part, text: stripLoneSurrogates(part.text) }
+              : part))
+        : stripLoneSurrogates(String(rest.content ?? '')),
+    }))
 
     // 温度：**默认 0.4**（助手说话要有变化），但允许环境变量覆盖（D-174）。
     // 评测把它固定成 0：那时量的是 harness，不是采样噪声；而线上默认值一个字没改。
@@ -540,7 +555,20 @@ export class AssistantService {
         + '**如果你需要回忆用户之前说过的事，先调 `search_memory` 查一下再回答**，'
         + '不要凭工作窗口里的残留硬答——窗口只有最近几条，更早的事已经滚出去了。）')
     }
-    return parts.join(SEP)
+    // **最后一道防线：清掉孤立代理项**（半个 UTF-16 字符）。
+    //
+    // 为什么要有这道防线（2026-11-30 现场）：system prompt 里的内容**来自很多地方**——
+    // 技能描述、记忆事实、收藏标题、联系人昵称、用户消息。任何一个来源带进**半个 emoji**，
+    // 发给服务端时就会让**整个助手对所有端点失效**：
+    // `Failed to parse the request body as JSON: messages[0].content: unexpected end of hex escape`。
+    //
+    // 难查的地方在于：Node 的 `JSON.parse` 接受并保留孤立代理项，所以**本地完全正常**，
+    // 只有严格的服务端解析才炸；错误信息说"请求体不是合法 JSON"，而请求体经
+    // `JSON.stringify` 出来必然合法——真因隔着三层，指不到"某个名字里的半个 emoji"。
+    //
+    // 所以在**拼完整个 prompt 之后**统一清一次：不管它从哪来，进不了请求体。
+    // 正常 emoji（成对代理项）不受影响。
+    return stripLoneSurrogates(parts.join(SEP))
   }
 
   /** 白名单为空的首次配置提示是否已经打过了（只打一次，别把日志刷满） */

@@ -126,9 +126,11 @@
 | 命令 | 标记 | 用途 | 关键选项 |
 |---|---|---|---|
 | `assistant start/stop/status/log/trace` | 混合 | 微信里的第二大脑守护进程 | `--lines` `--last` `--json` |
-| `panel` | — | 本机面板窗口。`--ask "问题"` 可在命令行直接问 | `--status` `--ask` `--scene` |
+| `assistant memory` | 混合 | 查看/修复某个记忆桶（摘要、事实、压缩归档） | `--user <id>` `--rebuild-summary` `--reset-summary` `--json` |
+| `panel` | — | 本机面板窗口。`--ask "问题"` 可在命令行直接问助手 | `--status` `--ask` `--scene` `--yes` `--dry-run` `--json` |
+| `assistant status/start/stop` | 混合 | 助手守护进程的启停与状态。`panel --ask` 依赖它 | `--yes` `--json` |
 | `mcp-config` | 只读 | 输出 MCP 配置，接进 Claude Code 等客户端 | `-o <文件>` `--json-result` |
-| `skill list/show/check` | 只读 | 本机 SKILL.md 技能包的发现与体检 | `--query` `--json` |
+| `skill list/show/check` | 只读 | 本机 SKILL.md 技能包的发现与体检。`skill list` 的描述行是**压缩过的**（gist + 触发条件），不是原文——要看全文用 `skill show <id>` | `--query` `--json` |
 | `scene list/show/add/remove/enable/disable/bind/unbind` | 混合 | 会话场景（按会话生效的提示词预设） | `--id` `--name` `--keywords` `--scene` `--dry-run` `--yes` |
 | `plugin list/add/remove/enable/disable/trust/untrust/doctor` | 混合 | MCP 工具插件（进程外运行，默认逐次确认） | `--yes` `--json` |
 

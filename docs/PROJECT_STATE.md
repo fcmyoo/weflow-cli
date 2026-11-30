@@ -2,6 +2,54 @@
 
 > Last reviewed: 2026-10-02 (the historical backfill can fetch one topic at a time - `--topic AI` uses the classifier the script already had, `_guess_topic`, which reads only an article's title and its account name and never the body, so it selects exactly the articles a full run would file under that topic: over 2025-09-05 ~ 2026-03-02 the untouched backlog is 9,207 articles across 156 days (official accounts only, `gh_%`), 1,758 of them AI, and a full run needs 3,929 network fetches against the AI run's 1,208 (the rest already carry enough text in the database); the window has since been fetched in full - **8,754** articles over 157 days in an archive whose index matches the directory on **every** day, then carried through reading notes and cards into the Vault, which now holds **49,953** concept pages with **0** broken links. A day written that way is **partial and says so** - `topicFilter` in `.articles.json`, the missing topics named in its README, and `day_done` refusing to treat it as finished, so a later full run still covers it; auditing that turned up the same defect already shipped in `--limit-per-day`, where a sliced day read as complete and everything past the limit was silently out of scope, which now carries its own marker and is redone on the next run (D-060); previously, 2026-09-28 (the Vault's copy of an article is cleaned as it is copied in - the eight WeChat interface phrases go, the frontmatter and any fenced code block stay, and the fetched original in `output/biz-daily` stays byte-for-byte (D-055); the rule that decides which days that copy covers had been keyed off a `backfilled` marker that only one of the two writers sets, so **12 days were never copied and never reported as skipped** - it now asks whether the day holds an article, 187 → 199 days; `wiki lint`'s duplicate-title report was **rebuilt**, not re-tuned: the old rule (a common substring of ≥5 characters covering ≥40% of the shorter title) had gone from useful at 5,062 pages to **424,697 groups** at 22,374, so it now reports two tiers - 314 groups that differ only in spacing/hyphen/case/plural and use the **same normaliser as `wiki compile --merge-duplicates`** (so the list is directly executable; measured, every group is one that tool would merge), and 378 groups where one name is the other plus a qualifier, labelled as a lead rather than a conclusion because hand-sampling puts its precision near half (a "hub" filter takes out the worst of it - `agent` alone is contained in 731 names). Per-directory, because the two concept directories are two knowledge bases and the merge tool runs per directory - the first version compared across both and so told the reader that two cross-line groups were mergeable when the tool could never touch them; the merge was then run on the resulting list, absorbing **341 pages** (338 article-line, 3 chat-line) into their duplicates, and `wiki lint` still reports **0 broken links** because `aliases` catch the old names. That run also exposed a latent defect in the merge itself: it carried `sources:` over from the surviving page only, so **all 315 merged groups** lost at least one card name from their frontmatter. That key drives `来源/文章|聊天|收藏` tag inference, so the fix is to union it, and the 315 pages were repaired from the pre-merge backup. Measured afterwards: the loss changed no tag, because **0 of 22,033 pages carry sources from more than one line** - latent, not live; the knowledge base now holds **35,463** article copies, **34,092** reading notes and **22,374** concept pages across both lines, most of the article ones built with no model call; previously, 2026-09-27 (the two knowledge bases - articles and conversations - were split into one Vault with two directories, `Wiki/Concepts` and `Chat/Concepts`, which meant teaching five readers that a second directory exists, since reading one of two halves the results silently rather than failing; `wiki lint` went from 7,872 broken links to 0; previously, 2026-09-26: the knowledge base has a health check and a gate on what deserves a page - 120 article notes produced 387 concepts of which 37 were durable, and the 108 resulting pages (86 from articles, 6 from conversations, 6 from WeChat favourites, 5 from the user's own notes - a fourth source added the same day, which reads hand-written notes read-only and marks its summaries as model readings) passed `wiki lint` with 0 breaks, and the generated vault now explains itself (generated-vs-hand-edited, `verified: false`, `知识/概念` and `来源/文章|聊天|收藏` nested tags, and the graph-filter string to use - conventions borrowed from a local Obsidian vault built for exam prep); a 1200-token cap was truncating the chat line's JSON on long conversations and is now 2000; the WeChat channel reports an expired token instead of retrying forever; conversations now feed the knowledge base as cards the existing wiki pipeline aggregates; drafted replies: text only, never sent, and never judged against the user's own last message; the assistant may not invent a reason for a tool failure; every extension point in docs/EXTENDING.md now names the test that catches a missed step; extension is in-repo or over MCP, by decision). This is the current maintenance snapshot, not a release note. Keep it factual and update it with meaningful project changes.
 
+- **技能目录行不再切掉「何时该用」**（2026-11-30，fork 本地，agent-v1.0.2）。
+  技能描述是模型判断「该不该用这个技能」的**唯一依据**（正文要按需 `read_skill`
+  才读得到，目录里看不到触发条件的技能模型根本不会去读），
+  而旧的目录行按 80 字盲切描述。本机实测 60 个技能：55 个描述超长，
+  其中 **40 个截断后触发条件整段消失**（hindsight-coding-agent 的
+  `Use when the user says…` 正好在第 89 字）。这个失效是**静默**的——
+  技能照常列在那里，只是"什么时候该用它"没了。
+  现在：`utils/text.ts` 新增 `condenseForCatalogue`（描述超预算时，
+  **从触发关键词的位置开始留**触发句，剩余预算给描述开头的 gist；
+  触发句本身可能很长，从句首截会把关键词一起截掉），
+  `skillCatalogueLines` 与 `weflow-cli skill list` 均已改用。
+  同一把尺子（同一套触发条件判定）对比：触发条件丢失从 **40/55 降到 11/55**，
+  那 11 个是技能描述**本身**就没写触发条件（egm-resolve、playwright-e2e-testing 等），
+  属技能作者的问题而非工具的。回归测试 `test/skill-catalogue-trigger.test.ts` 13 项，
+  含两条负对照（退回盲切 → 触发条件消失）。
+
+- **半个 emoji 不再让助手整体失效**（2026-11-30，fork 本地，agent-v1.0.1）。助手此前对所有端点报
+  `LLM 400: Failed to parse the request body as JSON: messages[0].content: unexpected end of hex escape`，
+  面板显示「❌ 大脑暂时离线」，而 `assistant status` 一切正常。真因是**孤立代理项**：
+  技能描述被 `slice(0, 80)` 按 UTF-16 **码元**截断时，正好切在 emoji（🧠 U+1F9E0，代理对
+  `D83E DE80`）中间，切出半个高代理项 `\ud83e` 进了 system prompt。
+  **本地完全测不出来**——`JSON.stringify` 把它输出成合法的 `\udXXX`，Node 的 `JSON.parse`
+  接受并保留，只有严格的服务端解析才炸；错误信息说"请求体不是合法 JSON"，而请求体必然合法，
+  真因与错误信息隔着三层。
+  现在：`utils/text.ts` 新增 `clipByCodePoint`（切点落在高代理项上时退一格）与
+  `stripLoneSurrogates`（防线，清落单的代理项，成对的正常 emoji 不受影响）；
+  技能描述、技能正文、聊天记录与引用消息的截断一律改用码点安全版本；
+  system prompt 拼完、`callLLM` 发出前各统一清洗一次（记忆事实、收藏标题、昵称、
+  用户粘贴的半个 emoji 都可能从别处进来）。回归测试 `test/lone-surrogate-guard.test.ts`
+  8 项，含正对照（正常 emoji 一字不改）与负对照（回退实现即变红）。
+  > 排查过程中助手回了 5 次错误，那 5 条都被存进工作窗口——**故障现场会变成长期记忆**，
+  > 修完已清理（`assistant_memory.json.bak-before-cleanup-20261130` 留有备份）。
+
+- **通用文档读取（`read_document`）的依赖已补齐**（2026-11-30，fork 本地）。上游 1.23.0
+  发布了 `read_document` 助手工具与 `scripts/read_document.py`，但**五个解析依赖没进
+  `requirements.txt`**（`beautifulsoup4` / `python-docx` / `openpyxl` / `python-pptx` / `xlrd`）。
+  缺 `beautifulsoup4` 时 `read_html` 退到正则兜底，而正则只去标签、**不去 `<script>` 内容**，
+  脚本源码会混进正文——本机实测装上 bs4 后同一条测试直接转绿，**代码一行没改**。
+  五个依赖都是**函数内延迟导入**：缺哪一个只有那类文件读不了，其余格式照常。
+  另修了 `test/dependency_declared_test.py` 的 `IMPORT_TO_PACKAGE` 映射表
+  （缺 `docx`→`python-docx`、`pptx`→`python-pptx` 两条，导致依赖已声明却仍报缺失）。
+
+- **`obsidian` 三工具恢复注册**（2026-11-30，fork 本地）。上游重构了 `HANDLED_TOOL_NAMES`
+  的填充方式（从「switch 开头统一登记」改成「每个 case 内部显式登记」），本地三个
+  `obsidian_*` case 沿用旧写法，合并后**不再被登记**——模型看得见、调得到，收到的却是
+  一句「(未知工具)」。这类失败不会自己暴露：声明还在、代码还能编译，只有
+  `test/tool-registry.test.ts` 的守卫会红。
+
 - **`sessions` 的 `-n/--limit` 现在真的截断了**（2026-11-23 修）。`listSessionsDetailed`
   收了 `limit` 参数却**从不使用它**，而 NT 后端的 `getSessions()` 也没有 limit 参数——它要跨
   所有分片聚合出每个会话的最新消息才能排序（`scripts/nt_decrypt.py` 按 `sortTimestamp`

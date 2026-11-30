@@ -74,6 +74,60 @@ weflow-cli setup      # 建自管 venv（Windows 上用预编译轮，免装编�
 3. 守护进程没跑 → `weflow-cli assistant status`
 4. 看它最近几轮怎么走的 → `weflow-cli assistant trace --last 3 --json`
 
+## `panel --ask` 回「❌ 大脑暂时离线」
+
+`reply` 里是这句，说明**助手调用模型失败**，不是你的问题。按顺序查：
+
+1. **守护进程是不是旧进程**：改了源码或升级过版本后，跑着的守护进程**还在用旧代码**。
+   `weflow-cli assistant stop --yes` 再 `weflow-cli assistant start --yes`，等几秒再试。
+   > 这是最常见的一种：代码明明修好了，助手却还在报同一个错——
+   > **守护进程加载的是启动那一刻的代码，不热更新**。
+2. **看 `assistant status --json`**：`aiConfigured` 必须是 `true`；`daemonRunning` 必须是 `true`。
+3. **报错里带 `401`/`403`** → key 不对或没权限 → `weflow-cli config set-env deepseekApiKey <环境变量名>`。
+4. **报错里带 `unexpected end of hex escape`** → 请求体里混进了**半个 emoji**
+   （孤立代理项）。本 fork 已修（截断改为按码点安全 + 出站前统一清洗），
+   旧版本仍会犯——升级并重启守护进程即可。
+5. **报错里带 `Failed to parse the request body as JSON`** → 同上，指向同一个病因，
+   别被"请求体坏了"带偏（请求体经 `JSON.stringify` 出来必然合法）。
+
+## 助手读不了 Word/Excel/PDF
+
+助手侧 `read_document` 工具依赖五个包：`beautifulsoup4` / `python-docx` / `openpyxl` /
+`python-pptx` / `xlrd`。**缺包时只有那一类文件读不了**，其余格式照常。
+
+```bash
+~/.weflow-cli/venv/Scripts/python.exe -m pip install beautifulsoup4 python-docx openpyxl python-pptx xlrd
+```
+
+> 这五个包**在 `requirements.txt` 里声明着**，但装完 `setup` 仍可能缺——
+> 声明与实装是两件事。装完要**重启守护进程**才生效。
+
+## 某个技能模型从来不用 / 助手不知道什么时候该用它
+
+技能描述是模型判断「该不该用这个技能」的**唯一依据**——正文要按需 `read_skill`
+才读得到，目录里看不到的技能，模型根本不会去读。
+
+先看它在目录里长什么样：
+
+```bash
+weflow-cli skill list --query <技能名>
+```
+
+三种常见原因：
+
+1. **描述里没有写「何时该用」**。只写了「这是什么」的技能，模型无从判断。
+   补一句 `Use when the user asks for X`（或中文「当用户要 X 时使用」）——
+   这是**技能作者**要改，改在那个技能的 `SKILL.md` frontmatter 里。
+2. **目录行是被压缩过的**。`skill list` 显示的是「描述开头的 gist + 那句触发条件」，
+   不是原文。要看完整描述用 `weflow-cli skill show <id>`。
+3. **技能根本没被扫到**。用 `weflow-cli skill check --json` 体检：
+   会报出读不出的目录、frontmatter 不闭合的、跨目录撞名的。
+
+> 2026-11-30 修过一次根因：目录行原先按 80 字盲切，本机 55 个超长描述里
+> **40 个的触发条件被整段切掉**——技能照常列在那里，模型却不会用。
+> 现在改成「从触发关键词的位置开始留」，同一把尺子下丢失降到 11/55
+> （那 11 个是描述**本身**就没写触发条件）。
+
 ## preflight 报 `initialized: false`
 
 退出码 2 表示**工具可用但数据没初始化**。这时只读命令会返回空——
@@ -99,6 +153,39 @@ weflow-cli sessions -k 关键词 --json | jq '.sessions[:8]'   # 旧版的变通
 ```
 
 > `contacts -n` 与 `messages -n` 一直生效（走的是另一个实现），只有 `sessions` 有过这个问题。
+
+## 助手的摘要里混进了编造的内容
+
+助手把旧对话压成摘要（L2）时用的是「就地改写」——压进去的原话随后就删了，
+所以**摘要一旦混进模型编造的内容，就没有任何办法自动清掉**：模型会在后续对话里
+反复复述那句假话。
+
+1.23.0 起可以人工修：
+
+```bash
+weflow-cli assistant status --json                    # 先看当前 memoryBucket（就是 --user 的值）
+weflow-cli assistant memory --user <bucket> --json            # 先看现状：摘要、事实、压缩归档
+weflow-cli assistant memory --user <bucket> --rebuild-summary  # 用归档里的原话重算摘要（会调一次模型）
+weflow-cli assistant memory --user <bucket> --reset-summary    # 归档为空时的最后手段：清空摘要
+```
+
+**代价要说清楚**：`--reset-summary` 清掉之后，助手**不再知道"之前聊过什么"的概括**，
+短期对话体会变差。但事实（L3）与工作窗口（L1）都还在。
+`--rebuild-summary` 只覆盖归档里那几批（归档不是完整历史），不是全量重算。
+
+## 助手的工具数与文档对不上
+
+助手工具面随版本变化，且**不同机器上不一样**——工具表按「前置条件是否满足」过滤
+（没有 embedding key 就不提供语义检索，没有 wereadApiKey 就不提供微信读书）。
+
+**不要写死工具数量**。要查当前版本实际提供什么：
+
+```bash
+weflow-cli capabilities --json
+```
+
+`read` 段是「能力 → 命令路径」的映射，`safety` 段记录哪些需要确认、哪些会写文件。
+`agentVersion` 是助手自己的版本号（与 npm 包版本解耦）。
 
 ## 通用的排查顺序
 

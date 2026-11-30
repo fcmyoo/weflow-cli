@@ -178,3 +178,45 @@ weflow-cli config set assistantWhitelist "你的@im.wechat ID"
 **不登录微信也能用**：`weflow-cli panel` 打开本机面板，与微信里是**同一个大脑**（同一份记忆、同一条配额）。
 
 隐私档位 `assistantPrivacy`：`strict`（默认，第三方聊天正文不出境）· `balanced` · `open` · `ollama`（完全不出网）。
+
+## 配方 J：让助手读一个本地文档（Word/Excel/PPT/PDF/HTML）
+
+**这是助手侧的能力，CLI 没有对应命令**——`read_document` 是助手的工具。
+
+```bash
+# 1. 先确认助手在跑
+weflow-cli assistant status --json          # daemonRunning 必须是 true
+
+# 2. 问它（--yes 必需：会调 AI、占配额）
+weflow-cli panel --ask "读一下 D:/资料/季度报表.xlsx，告诉我各区域销售额和同比" --yes --json
+```
+
+输出是 `{success, status, reply}`，`reply` 是助手的答复原文。
+
+**能读什么**：`.txt` `.md` `.pdf` `.html` `.docx` `.xlsx` `.pptx` `.xls`。
+
+**坑**：
+
+- **依赖五个包**（`beautifulsoup4` / `python-docx` / `openpyxl` / `python-pptx` / `xlrd`）。
+  缺包时**只有那一类文件读不了**，其余照常——所以"Excel 读不了但 PDF 能读"就是缺 `openpyxl`。
+  装完要**重启守护进程**才生效。
+- **HTML 里的 `<script>` 内容不会进正文**（走 BeautifulSoup 解析，脚本先被剥掉）。
+- **一次一问**，没有批量模式；要读多个文件就多问几轮。
+- 助手**也会记住**这次对话——失败的话（`❌ 大脑暂时离线`）错误文本会进记忆，
+  修好后它仍会复述"大脑离线"。修完记得清记忆。
+
+## 配方 K：在命令行问助手一句（不打开面板）
+
+```bash
+weflow-cli panel --ask "我最近在等谁回话？按紧急程度排" --yes --json
+```
+
+`--scene <id>` 可以只给这一次指定场景，不改会话绑定。
+
+**什么时候用它而不是 CLI**：
+
+| 想要 | 用 |
+|---|---|
+| 数据（会话列表、消息、导出、检索命中） | CLI 对应命令 |
+| 答案（综合、推理、引用原文） | `panel --ask` |
+| 读本地文件、联网搜索 | `panel --ask`（CLI 没有） |

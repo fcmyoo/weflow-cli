@@ -27,6 +27,7 @@ import { createPythonProcessEnv, safeSubprocessError } from '../src/utils/python
 import { DateRangeError, parseLocalDateOrIso, resolveExportDateRange } from '../src/utils/dateRange.js'
 import { resolvePackageRoot as resolvePackageRootFrom } from '../src/utils/packageRoot.js'
 import { resolveOutputRoot } from '../src/utils/outputRoot.js'
+import { condenseForCatalogue } from '../src/utils/text.js'
 import { WechatMessageService } from '../src/services/wechatMessageService.js'
 import { whitelistService, MAX_TEXT_LENGTH } from '../src/services/whitelistService.js'
 import { authorizeOutbound, parseOutboundPolicy, performOutbound } from '../src/services/outboundSend.js'
@@ -8387,7 +8388,7 @@ skillCmd
     for (const r of rows) {
       const tag = r.state === 'disabled' ? chalk.gray('[已禁用] ') : ''
       console.log(`${tag}${chalk.cyan(r.id)}${r.version ? chalk.gray(' v' + r.version) : ''}  ${r.name}`)
-      if (r.description) console.log(chalk.gray(`    ${r.description.slice(0, 100)}`))
+      if (r.description) console.log(chalk.gray(`    ${condenseForCatalogue(r.description, 140)}`))
       for (const n of r.notes) console.log(chalk.yellow(`    ⚠ ${n}`))
     }
     console.log(chalk.gray(`\n共 ${rows.length} 个。正文：weflow-cli skill show <id>`))

@@ -61,6 +61,57 @@ All notable user-facing changes are recorded here. This project follows [Semanti
 
 ## Unreleased（fork 本地，未发布）
 
+- **技能目录行曾把「何时该用」整段切掉——四成技能在模型眼里等于没装**。
+  技能描述是模型判断「该不该用这个技能」的唯一依据（正文要按需 `read_skill` 才读得到），
+  而旧的目录行按 80 字盲切描述。本机实测 60 个技能：55 个描述超长，
+  其中 **40 个截断后触发条件整段消失**（hindsight-coding-agent 的
+  `Use when the user says…` 正好在第 89 字）。
+  这个失效是**静默**的：技能照常列在那里，只是"什么时候该用它"没了。
+  修法：目录行不再盲切，改为「描述开头的 gist + 触发条件」的压缩，
+  **从触发关键词的位置开始留**（触发句本身可能很长，从句首截会把关键词一起截掉）。
+  同一把尺子对比：触发条件丢失从 40/55 降到 11/55，那 11 个是技能描述**本身**
+  就没写触发条件（egm-resolve、playwright-e2e-testing 等），属技能作者的问题。
+  `weflow-cli skill list` 的人类可读输出同样受益。
+
+- **半个 emoji 曾让助手对所有端点整体失效——已修**。现场报的是
+  `LLM 400: Failed to parse the request body as JSON: messages[0].content: unexpected end of hex escape`，
+  面板显示「❌ 大脑暂时离线」，而 `assistant status` 一切正常。
+  真因：技能描述被截到 80 字时，`slice` 按 UTF-16 **码元**切，正好切在 emoji 的代理对中间，
+  切出**半个字符**（孤立代理项）进了 system prompt。**本地测不出来**——Node 的
+  `JSON.parse` 接受并保留它，只有严格的服务端解析才炸，而错误信息说"请求体不是合法 JSON"，
+  与真因隔着三层。
+  修法：截断改为**按码点安全**（宁可少留一个字符也不切出半个字符），并在 system prompt
+  拼完、请求发出前各清一次**孤立代理项**。同一个 `slice` 陷阱在聊天记录正文与引用消息
+  的截断里也有，一并修掉——**那条路比技能描述更容易踩到**（聊天记录里 emoji 极常见）。
+
+- **通用文档读取（`read_document`）的依赖补齐——此前"声明了却跑不了"**。上游 1.23.0
+  发布了 `read_document` 助手工具与 `scripts/read_document.py`，但**五个解析依赖没进
+  `requirements.txt`**（`beautifulsoup4` / `python-docx` / `openpyxl` / `python-pptx` / `xlrd`），
+  装完 `setup` 也一样缺。本机实测：装上后 `.docx` / `.xlsx` / `.pptx` / `.xls` 全部可读，
+  且 **HTML 改走 BeautifulSoup 后 `<script>` 里的内容不再漏进正文**——
+  此前缺 bs4 时它退到正则兜底，而正则只去标签、不去脚本内容，脚本源码会混进正文。
+  > 五个依赖都是**函数内延迟导入**：缺哪一个只有那类文件读不了，其余格式照常。
+
+- **`obsidian` 三工具恢复注册**。上游重构了 `HANDLED_TOOL_NAMES` 的填充方式
+  （从「switch 开头统一登记」改成「每个 case 内部显式登记」），本地三个 `obsidian_*` case
+  沿用旧写法，合并后**不再被登记**——模型看得见、调得到，收到的却是一句「(未知工具)」。
+  这类失败不会自己暴露：声明还在、代码还能编译，只有工具注册表的守卫会红。
+
+- **`sessions` 的 `-n/--limit` 现在真的截断了**。此前 `listSessionsDetailed` 收了 limit
+  参数却从不使用，NT 后端的 `getSessions()` 也没有 limit（它要跨所有分片聚合才能排序，
+  SQL 层的 LIMIT 会切在「分片内」而不是「全局最近」）。结果是 `sessions -n 8` 返回**全部**
+  会话（本机实测 1728 条），而文档一直把它当有效选项写着。现在截断发生在聚合之后。
+
+- **助手记忆写入会带溯源了**。`save_memory` 存的都是"用户刚说过、明确要求记住的"
+  （过敏、用药这类安全关键事实常走这条路），此前它比模型抽取的那条**少** `sourceQuote` /
+  `sourceTurn`，对账永远核不到它。现在不传 source 时自动从工作窗口自取
+  （最近一条用户消息截断 + 当前轮号）；同时修正了 `evidence` 字段的注释——
+  它原写「轮次号 / 原话片段」，实现写的却是 `transcript:日期` 或 `not-in-transcript`，
+  **注释与实现不符会让人按注释做出错误假设**。
+
+- **修正 `requirements.txt` 里残留的合并冲突标记**（`PyMuPDF` 与 `pyzipper` 两段被标记隔开，
+  照原样 `pip install -r` 会直接报错）。两段都保留。
+
 - **语义检索改用硅基流动免费档 `BAAI/bge-m3`**（此前是阿里云百炼 `text-embedding-v4`）：
   免费、1024 维、接口格式一致，**不需要 API 余额**。配置项 `embeddingProvider`
   （`siliconflow` / `dashscope`，环境变量 `WEFLOW_EMBEDDING_PROVIDER` 可覆盖）。
