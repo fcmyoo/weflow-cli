@@ -21,6 +21,34 @@
 **昵称可能有特殊字符**（emoji、少数民族文字、组合字符），打印时注意转义，
 不要假设 `name` 是干净的中文。
 
+## 换引擎前先看实测
+
+**视觉能力各引擎差别很大**，别凭榜单选。实测报告（含每个模型的准确率、速度、价格、
+以及踩过的坑）见 **`docs/VISION-MODELS.md`**——2026-12-01 在本机用同一把尺子量过：
+
+- `deepseek-chat` 看图能力实测与 `Qwen3-VL-30B-A3B` **基本等价**，但**快约 10 倍**、
+  价格更低；**不支持视频**。
+- `Qwen3-VL-30B-A3B-Instruct` 是实测里**唯一真正抽了多帧**的视频模型。
+- `Qwen3-VL-8B-Instruct` 的视频能力**是假的**——它只取中间一帧当静态图。
+- `Qwen3-VL-32B-Instruct` **不接受** `video_url`（尽管文档说 Qwen3-VL 支持视频）。
+- `Qwen3-Omni-30B-A3B-Instruct` 实测最差：漏字、漏位，还**幻觉**出图里没有的词。
+
+复跑：`npx tsx scripts/bench_vision.ts --models <列表> --repeat 3`
+
+## 换引擎前先看实测
+
+**视觉能力各引擎差别很大**，别凭榜单选。实测报告（含每个模型的准确率、速度、价格、
+以及踩过的坑）见 **`docs/VISION-MODELS.md`**——2026-12-01 在本机用同一把尺子量过：
+
+- `deepseek-chat` 看图能力实测与 `Qwen3-VL-30B-A3B` **基本等价**，但**快约 10 倍**、
+  价格更低；**不支持视频**。
+- `Qwen3-VL-30B-A3B-Instruct` 是实测里**唯一真正抽了多帧**的视频模型。
+- `Qwen3-VL-8B-Instruct` 的视频能力**是假的**——它只取中间一帧当静态图。
+- `Qwen3-VL-32B-Instruct` **不接受** `video_url`（尽管文档说 Qwen3-VL 支持视频）。
+- `Qwen3-Omni-30B-A3B-Instruct` 实测最差：漏字、漏位，还**幻觉**出图里没有的词。
+
+复跑：`npx tsx scripts/bench_vision.ts --models <列表> --repeat 3`
+
 ## 标记说明
 
 | 标记 | 含义 |
@@ -46,6 +74,10 @@
 | `config clear` | 写盘 | 清空全部配置（破坏性） | `--dry-run` `--yes` |
 | `config forget-keys` | 写盘 | **忘掉已保存的密钥**（换账号或轮换密钥时用；只清密钥，不动其他配置） | `--dry-run` `--yes` |
 | `capabilities` | 只读 | **AI 能力清单（唯一事实源）** | `--json` |
+| `config set aiEngine <引擎>` | 写盘 | 换 AI 引擎：`deepseek` / `ollama` / `lmstudio`。**换引擎 = 换模型**，能力面随之变（视觉/视频支持不一样） | `--dry-run` `--yes` |
+| `config set aiBaseUrl <url>` + `aiModel <名>` | 写盘 | 接**任意 OpenAI 兼容端点**（硅基流动、OpenRouter、302.ai…）。密钥仍读 `deepseekApiKey` 那个键位 | `--dry-run` `--yes` |
+| `config set aiEngine <引擎>` | 写盘 | 换 AI 引擎：`deepseek` / `ollama` / `lmstudio`。**换引擎 = 换模型**，能力面随之变（视觉/视频支持不一样） | `--dry-run` `--yes` |
+| `config set aiBaseUrl <url>` + `aiModel <名>` | 写盘 | 接**任意 OpenAI 兼容端点**（硅基流动、OpenRouter、302.ai…）。密钥仍读 `deepseekApiKey` 那个键位 | `--dry-run` `--yes` |
 | `scan` | 只读 | 扫描数据目录里的账号 | `--path` `--json` |
 | `dbkey` | 写盘 | 从运行中的微信进程提取密钥 | `--timeout` `--dry-run` `--yes` `--force`（已有配置也强制重捕）`--scan`（改用内存扫描，不注入 DLL）`--save`（配合 `--scan` 把「盐→密钥」写进配置）`--time-budget <秒>`（`--scan` 的扫描上限，默认 120） |
 

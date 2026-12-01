@@ -75,6 +75,7 @@ scripts/regen_wsl_keys.mjs
 !docs/POSITIONING.md
 !docs/DEEPSEEK_V4_FLASH施工文档.md
 !docs/JEV应用施工文档.md
+!docs/VISION-MODELS.md
 .DS_Store
 Thumbs.db
 
