@@ -23,12 +23,13 @@ description: >
 ## 何时使用
 
 出现下列意图时使用本技能。**这是入口索引**：命令按用途分组，
-每条的完整选项见 `references/commands.md`。
+完整选项见 `references/commands.md`。
 
 | 意图 | 命令 |
 |---|---|
 | **查聊天**：谁在聊、聊了什么、某人 wxid、群成员、头像、未读 | `sessions` `messages` `contacts` `contact-schema` `avatar` `extras` `sync` `cache` |
 | **收藏 / 朋友圈 / 媒体**：收藏的文章、朋友圈动态、图片文件在哪 | `fav` `sns` `media` `ledger` |
+| **看聊天里的照片**：图里是什么、截图写了什么 | **问助手**（`look_at_image`） |
 | **导出存档**：聊天记录、批量导出、图片视频、表情包、证据包 | `export` `export-batch` `media-export` `emoji` `evidence` `evidence-review` |
 | **搜索与问答**：按意思找、按字面找、带引用的答案、RAG | `search` `chat` `ask` `search-index` |
 | **关系洞察**：谁在等我回话、关系冷热、欠账、线索、那年今日、共同群 | `awaiting` `bonds` `promises` `leads` `today` `network` `timeline` |
@@ -49,12 +50,11 @@ description: >
 微信里的助手有一整套工具面，**CLI 命令里没有对应物**——要它们就用 `panel --ask`。
 完整清单见 `references/assistant-tools.md`；最常用的一组：
 
-`list_sessions` `get_messages` `search_chats`（字面搜） `search_semantic`（按意思搜）
-`read_document`（本地 Word/Excel/PPT/PDF/HTML） `draft_reply`（**只起草，绝不发送**）
-`save_memory` `obsidian_search`
+`list_sessions` `get_messages` `look_at_image`（看图） `search_chats`（字面搜）
+`search_semantic`（按意思搜） `read_document`（本地 Word/Excel/PPT/PDF/HTML）
+`draft_reply`（**只起草，绝不发送**） `save_memory` `obsidian_search`
 
-> 工具面**随本机配置变化**（没配 embedding key 就没有语义检索）。
-> 查实际可用：`weflow-cli capabilities --json`。
+> 工具面**随本机配置变化**。查实际可用：`weflow-cli capabilities --json`。
 > 助手侧的命令名是 `mcp__weflow-cli__<工具名>`。
 
 ### 插件（`plugin`）
@@ -62,9 +62,8 @@ description: >
 把**外部 MCP server** 的工具并进工具面（进程外运行，**默认逐次确认**）：
 `plugin list` `plugin add <目录>` `plugin doctor` `plugin trust <id>` `plugin run <id>`。
 
-**插件起不来时，它的工具根本不会出现在工具表里**——表现为"工具不存在"而不是报错。
-先跑 `plugin doctor`（逐个启动并报告能否连通、有哪些工具、声明了什么）。
-细节见 `references/commands.md`。
+**插件起不来时，它的工具根本不会出现在工具表里**——表现为"工具不存在"而不是报错，
+先跑 `plugin doctor`。细节见 `references/commands.md`。
 
 ## 两条路：CLI 命令，还是问助手
 
@@ -72,6 +71,7 @@ description: >
 |---|---|---|
 | 查会话、导聊天记录、搜收藏、跑分析、读微信数据 | **CLI 命令** | 直接、可脚本化、只读、无推理成本 |
 | **读本地文档**、**联网搜资料**、要**综合答案** | **`panel --ask`** | 只有助手有 `read_document` / `web_search`，**CLI 没有对应命令**；CLI 的 `search`/`ask` 只出检索结果，助手会综合成答案 |
+| **看聊天里的照片**（图里是什么、截图写了啥） | **`panel --ask`** | 助手有 `look_at_image` 把图**交给模型看**；CLI 只能把图**导出来**，看不了内容 |
 
 **判断口诀**：要**数据**就用 CLI；要**答案**、要**读外部文件**、要**联网**，就问助手。
 
@@ -89,6 +89,15 @@ weflow-cli panel --ask "帮我看看这个 Excel 里的销售数据" --yes --jso
 - **失败时 `reply` 里是「❌ 大脑暂时离线: ...」**——那是助手侧的报错，
   不是你的问题，按 `references/troubleshooting.md` 的「助手不回话」一节查。
 
+### 看聊天里的照片（唯一能"看见"图的路）
+
+助手有 `look_at_image`，把图**交给模型看**。**CLI 没有对应命令**——
+`media` / `media-export` 只能把图**导出来**，看不了内容。
+在助手对话里直接问「他发的那张图里是什么」即可。
+
+三条限制：`strict` 隐私模式下不可用（图片不出本机，此时只能导出来自己看）、
+一轮最多两张、MCP 客户端看不到（那条路只传文本）。详见 `references/assistant-tools.md`。
+
 ### 本机技能包（`skill list`）
 
 weflow-cli 会扫描本机的 `SKILL.md` 技能包（默认在 `~/.claude/skills` 与
@@ -102,11 +111,10 @@ weflow-cli skill show <id>            # 打印某个技能的 SKILL.md 正文
 weflow-cli skill check --json         # 体检：读不出的、描述缺失的、跨目录撞名的
 ```
 
-- `skill list` 的描述行是**压缩过的**（描述开头的 gist + 那句「何时该用」），
-  **不是原文**。要看完整描述用 `skill show <id>`。
+- `skill list` 的描述行是**压缩过的**（gist + 那句「何时该用」），不是原文——
+  要看完整描述用 `skill show <id>`。
 - **描述里必须写清「什么时候该用它」**——那是模型唯一的判断依据。
-  描述只讲「这是什么」的技能，模型不会去用。写「Use when the user asks for X」
-  比写「X 的详细说明」有用得多。
+  写「Use when the user asks for X」比写「X 的详细说明」有用得多。
 - `skill check` 会报出**没有 description** 的技能——那种技能模型基本不会用。
 
 ## 第 0 步：先探测，再调用
@@ -164,12 +172,11 @@ weflow-cli <命令> [子命令] [参数] [选项]
   结果被截断了就要说截断，不要让用户以为看到的就是全部。
 - 读取失败时（`success: false` 或退出码非 0）**原样说明错误**，
   不要把"读取失败"说成"没有消息"。
-- 导出类命令的产物落在 `~/.weflow-cli/output/` 或 `--output` 处，**把路径告诉用户**。
+- 导出类命令的产物落在 `~/.weflow-cli/output/` 或 `--output` 处，**告知用户路径**。
 
 **解析 JSON 时注意**：Node 可能往 **stderr** 写实验性警告
 （`ExperimentalWarning: SQLite is an experimental feature`）。
-stdout 本身是干净的 JSON——**不要把 stderr 合并进 stdout 去解析**，否则 JSON 会失败。
-需要看警告就单独读 stderr。
+stdout 本身是干净的 JSON——**不要把 stderr 合并进去解析**，否则 JSON 会失败。
 
 ### 常见返回结构（实测）
 
@@ -215,19 +222,15 @@ stdout 本身是干净的 JSON——**不要把 stderr 合并进 stdout 去解�
 `schema` / `version` / `agentVersion`。
 
 **`workflows` 段是 agent 的行为契约**——哪条要先预览、哪条要用户点头、
-哪条**不能由机器代做**（如 `init` 必须用户本人交互，工具不能代劳）。
-逐条见 `references/capabilities.md`；**配置项**（66 个键，含默认值与加密标记）
-见 `references/config.md`。
+哪条**不能由机器代做**（如 `init` 必须用户本人交互）。
+逐条见 `references/capabilities.md`；**配置项**（66 个键）见 `references/config.md`。
 
 命令详解见 `references/commands.md`，助手工具见 `references/assistant-tools.md`，
 端到端配方见 `references/workflows.md`，报错排查见 `references/troubleshooting.md`。
 
-> **清单会随版本漂**（CLI 70+ 顶层命令、120 子命令，助手另有 39 个工具）。命令面一变就重跑：
-> `npx tsx skills/weflow-cli/scripts/gen-assistant-tools.ts`（助手工具清单）
-> `npx tsx skills/weflow-cli/scripts/gen-capabilities-index.ts`（能力清单七段）
-> `npx tsx skills/weflow-cli/scripts/gen-config-keys.ts`（配置键表）
-> `npx tsx skills/weflow-cli/scripts/validate-skill-docs.ts`（校验名字都真实存在）
-> 后者会检查命令名/工具名是否存在、表格列数是否与表头一致、关键选项是否还在。
+> **清单随版本漂**，命令面一变就重跑 `skills/weflow-cli/scripts/` 下的四个脚本
+> （三个生成 + 一个 `validate-skill-docs.ts` 校验）。后者会检查命令名/工具名是否存在、
+> 表格列数是否与表头一致、关键选项是否还在。
 > **文档里的名字写错，agent 会一直去调不存在的命令，而文档不会报错。**
 
 ## 合法与隐私边界

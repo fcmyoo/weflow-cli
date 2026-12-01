@@ -140,7 +140,16 @@ def main():
     except Exception as exc:
         return _fail('读消息失败: %s' % exc)
 
-    row = next((r for r in messages if int(r[0] or 0) == args.local_id), None)
+    # **同一个 local_id 在不同分片里会重复**——`local_id` 只在单个分片内唯一。
+    # 实测一个群的三条分片里，#653 同时指向 2024 年的文本消息和 2026 年的图片消息。
+    # 取**首个**命中会拿到旧分片那条（排序按 create_time 升序，所以首个 = 最早），
+    # 于是助手明明递来一张图片，这里却答"不是图片（消息类型 1）"——
+    # 实测 527 张图片里只有 42% 能取对。
+    #
+    # 取**最新**的那条（create_time 最大）：助手侧展示消息时也是按时间排的，
+    # `get_messages` 给出的 `[图片 #N]` 指的是用户眼前那条最新的。
+    candidates = [r for r in messages if int(r[0] or 0) == args.local_id]
+    row = max(candidates, key=lambda r: int(r[5] or 0)) if candidates else None
     if row is None:
         return _ok({'reason': '这个会话里没有编号 #%d 的消息' % args.local_id})
     if int(row[2] or 0) != 3:

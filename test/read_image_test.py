@@ -164,6 +164,37 @@ class ReadImageTests(unittest.TestCase):
         self.assertIn('没有编号 #9999', data['reason'])
         self.assertEqual(calls['order'], [])
 
+    def test_the_same_local_id_in_two_shards_picks_the_newest(self):
+        """**同一个 local_id 在不同分片里会重复**——`local_id` 只在单个分片内唯一。
+
+        实测（2026-12-01）：一个群的三条分片里，#653 同时是 2024 年的文本消息和
+        2026 年的图片消息。取**首个**命中会拿到旧分片那条，于是助手明明递来一张图片，
+        这里却答"不是图片（消息类型 1）"——实测 527 张图片里只有 42% 能取对。
+
+        正确行为：取 **create_time 最大**的那条（助手侧展示消息也是按时间排的）。
+        """
+        old_text = (44, 7001, 1, 0, 1, 1733471662, 0, '', '旧的一条文本', b'')
+        new_image = (44, 9001, 3, 0, 1, 1796105353, 0, '', '<img md5="abc"/>', b'')
+        _, data, calls = run_main(['--talker', TALKER, '--local-id', '44'],
+                                  rows=(old_text, new_image), cache_dir=self.tmp)
+        self.assertTrue(data.get('b64'), '应取到图片，实际：%r' % data)
+        self.assertEqual(calls['resolve_args']['create_time'], 1796105353,
+                         '应取最新那条的 create_time')
+        self.assertEqual(calls['resolve_args']['server_id'], 9001,
+                         '应取最新那条的 server_id')
+
+    def test_an_older_image_does_not_win_over_a_newer_text(self):
+        """反向：新的是文本时，就该如实说"不是图片"——不能因为同号里有个旧的图片就取它。
+
+        取错方向的错误更隐蔽：助手要的是新消息，脚本却递了旧消息的图。
+        """
+        old_image = (44, 9001, 3, 0, 1, 1733471662, 0, '', '<img md5="abc"/>', b'')
+        new_text = (44, 7001, 1, 0, 1, 1796105353, 0, '', '新的一条文本', b'')
+        _, data, calls = run_main(['--talker', TALKER, '--local-id', '44'],
+                                  rows=(old_image, new_text), cache_dir=self.tmp)
+        self.assertIn('不是图片', data['reason'])
+        self.assertEqual(calls['order'], [], '不是图片就不该建索引')
+
     def test_a_bad_config_is_an_error_not_a_reason(self):
         # "配置错了"与"这张图取不到"要分开：前者要用户去修，后者不用
         out = io.StringIO()

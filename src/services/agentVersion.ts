@@ -14,7 +14,6 @@
  * 单一真相源：`capabilities --json` 从这里读，用户与脚本都能查询当前安装的版本。
  */
 export const AGENT_VERSION = {
-  version: '1.2.0',
+  version: '1.2.1',
   released: '2026-12-01',
-  note: 'fork 本地：skill 补齐 weflow-cli 自身的两块能力面——capabilities --json 的全七段（此前只用了 read 段，workflows 段的 31 条端到端工作流一条都没写进 skill，而那正是 agent 的行为契约：哪条要先预览、哪条要用户点头、哪条不能由机器代做）与 66 个配置键（此前只提过 3 个）；两份都由脚本从源码生成，不手抄。文档校验改成双向：不仅查「写多的名字都存在」，还查「源头有的、文档里也得有」——只查前者时，一整套能力在文档里一个字没写也完全合法。',
-} as const
+  note: 'fork 本地：修 read_image.py 的跨分片 local_id 重号——local_id 只在单个分片内唯一，原实现取首个命中，实测一个群 527 张图片里只有 42% 能取对（拿到的是别的分片里同号的历史消息，助手明明递来一张图却答"不是图片"）；现取 create_time 最新的一条，与助手侧展示顺序一致。同时 skill 补上"看图"入口：look_at_image 是唯一能让模型看见图片内容的能力，而它此前只在 references 的工具表里，主文档没有入口。',} as const

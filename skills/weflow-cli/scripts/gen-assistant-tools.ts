@@ -21,10 +21,41 @@ import { fileURLToPath } from 'url'
 
 const mcpNames = new Set((MCP_TOOL_DEFS as any[]).map(t => t.function?.name || t.name))
 
+/**
+ * 工具描述的**补充注解**——`TOOL_DEFS` 的描述是给模型看的（短），
+ * 而 skill 需要补上「怎么用 + 有什么限制」这些**不在描述里**的信息。
+ *
+ * 为什么手写在这里而不是改 `TOOL_DEFS`：那份描述是**运行时提示词**，
+ * 每轮都会发给模型，加长它等于每轮都多花 token；
+ * 而这些注解是**给人（和长上下文 agent）看的**。
+ *
+ * 键必须是真的工具名——`validate-skill-docs.ts` 会校验。
+ */
+const NOTES: Record<string, string> = {
+  look_at_image:
+    '**唯一能让模型"看见"图片内容的能力**——把图交给模型看，不只是"这里有一张图"。'
+    + '两条路：(1) 聊天记录里的图——`image` 填 get_messages 输出里 `[图片 #1234]` 的编号，'
+    + '`contact` 填会话；(2) 本轮来信自带的图——`image` 填 `#信1`（只有来信带图时才有这个句柄），'
+    + '不用 contact。'
+    + '**限制**：`strict` 隐私模式下不可用（图片不出本机，工具不会出现在工具表里）；'
+    + '一轮最多看两张；MCP 客户端看不到（那条路只传文本，图没人接）。'
+    + '本机取图走 `scripts/read_image.py`——它按 local_id 定位，而 **local_id 只在单个分片内唯一**，'
+    + '跨分片重号时脚本取 create_time 最新的那条（与助手侧展示顺序一致）。',
+  get_messages:
+    '读某个会话的消息。**图片消息会渲染成 `[图片 #N]`**——那个 N 就是 `look_at_image` 的 '
+    + '`image` 参数（strict 模式下不带句柄，因为那时看图被禁）。'
+    + '`createTime` 是**秒级**。',
+  search_chats: '**字面**搜索——按关键词匹配聊天内容。',
+  search_semantic: '**语义**搜索——按意思找（需要 embedding 供应商的 key，没配就没有这个工具）。',
+  read_document: '读本机文档（Word/Excel/PPT/PDF/HTML）。**CLI 没有对应命令**——只能问助手。',
+  draft_reply: '起草回复。**只起草，绝不发送**——发送要走 CLI 的 `draft --pick N --send`。',
+}
+
 const rows = (TOOL_DEFS as any[]).map(t => ({
   name: t.function?.name || t.name,
   desc: (t.function?.description || t.description || '').split('\n')[0].trim(),
   mcp: mcpNames.has(t.function?.name || t.name),
+  note: NOTES[t.function?.name || t.name],
 }))
 
 function cat(n: string): string {
@@ -59,10 +90,12 @@ lines.push('')
 for (const [c, list] of groups) {
   lines.push('## ' + c)
   lines.push('')
-  lines.push('| 工具 | 说明 | MCP |')
-  lines.push('|---|---|---|')
+  lines.push('| 工具 | 说明 | MCP | 补充注解 |')
+  lines.push('|---|---|---|---|')
   for (const r of list) {
-    lines.push('| ' + B + r.name + B + ' | ' + r.desc.replace(/\|/g, '\\|') + ' | ' + (r.mcp ? '是' : '—') + ' |')
+    const note = (r.note || '').replace(/\|/g, '\\|')
+    lines.push('| ' + B + r.name + B + ' | ' + r.desc.replace(/\|/g, '\\|') + ' | '
+      + (r.mcp ? '是' : '—') + ' | ' + (note || '—') + ' |')
   }
   lines.push('')
 }
