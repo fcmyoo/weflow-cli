@@ -1,17 +1,23 @@
 /**
- * skill 文档里的命令名必须**真实存在**——这条守卫盯住「文档与代码脱节」。
+ * skill 文档与代码的一致性守卫。
  *
  * **为什么值得一条测试**：写错一个命令名，agent 就会一直去调一个不存在的命令。
  * 而**文档本身不会报错**——Markdown 表格照样渲染得很好，
  * 只有真正执行时才发现。这类失败是纯静默的，也是最伤 agent 的一类。
  *
  * 命令面还随版本变（上游 1.23.0 就加了一批），手写的清单必然漂。
- * 所以校验是**对着真实 CLI 跑**的：读 `--help` 的输出，不靠人肉核对。
+ * 所以校验是**对着真实 CLI / 真实源码跑**的，不靠人肉核对。
  *
- * 覆盖三件事：
- * 1. 文档里提到的每个命令 / 子命令 / 助手工具都真实存在；
- * 2. 每个 Markdown 表格的列数与表头一致（列数错位会让渲染错乱）；
- * 3. 关键选项真实存在（写错的选项 agent 传了会报错）。
+ * 覆盖五件事：
+ * 1. 文档里提到的每个命令 / 子命令 / 工具 / 工作流 / 配置键都真实存在；
+ * 2. **反向**：源头有的，文档里也得有（抓「漏写」）；
+ * 3. 每个 Markdown 表格的列数与表头一致（列数错位会让渲染错乱）；
+ * 4. 关键选项真实存在（写错的选项 agent 传了会报错）；
+ * 5. SKILL.md 正文在微信助手 `read_skill` 的 8192 字上限内。
+ *
+ * 第 2 条是 2026-11-30 补上的：此前只有第 1 条（只查「写多的」），
+ * 结果一整套能力在文档里**一个字都没写**，检查却**完全合法**——
+ * 因为它只问"写多的对不对"，不问"该写的有没有"。
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
@@ -25,18 +31,50 @@ const SKILL = join(ROOT, 'skills', 'weflow-cli')
 const { TOOL_DEFS } = await import('../src/services/assistantTools.js')
 const TOOL_NAMES = new Set((TOOL_DEFS as any[]).map(t => t.function?.name || t.name))
 
+/** `capabilities --json` —— 项目自己定义的能力清单（唯一事实源） */
+const CAPS = JSON.parse(
+  execFileSync('node', [join(ROOT, 'cli.cjs'), 'capabilities', '--json'], {
+    encoding: 'utf8', maxBuffer: 4 * 1024 * 1024, cwd: ROOT,
+  }),
+) as any
+const WORKFLOW_NAMES = new Set<string>(Object.keys(CAPS.workflows || {}))
+const READ_CAP_NAMES = new Set<string>(Object.keys(CAPS.read || {}))
+const CAP_SECTION_NAMES = new Set<string>(Object.keys(CAPS))
+const SAFETY_FIELD_NAMES = new Set<string>(Object.keys(CAPS.safety || {}))
+
+/** `CliConfig` 的键名（从源码默认值字面量里取） */
+function configKeys(): Set<string> {
+  const src = readFileSync(join(ROOT, 'src', 'services', 'configService.ts'), 'utf8')
+  const m = /private config: CliConfig = \{([^\n]*)\}/.exec(src)
+  assert.ok(m, '找不到 CliConfig 默认值那行')
+  const out = new Set<string>()
+  for (const kv of m[1].matchAll(/([a-zA-Z][a-zA-Z0-9]*):\s*(?:'[^']*'|\[\])/g)) out.add(kv[1])
+  return out
+}
+const CONFIG_KEYS = configKeys()
+
 const FILES = [
   join(SKILL, 'SKILL.md'),
   join(SKILL, 'references', 'commands.md'),
   join(SKILL, 'references', 'workflows.md'),
   join(SKILL, 'references', 'troubleshooting.md'),
   join(SKILL, 'references', 'assistant-tools.md'),
-  join(SKILL, 'references', 'learnharness.md'),
-  join(ROOT, 'learnharness-zh', 'dsh', 'SKILL.md'),
-  join(ROOT, 'learnharness-zh', 'README.md'),
+  join(SKILL, 'references', 'capabilities.md'),
+  join(SKILL, 'references', 'config.md'),
 ].filter(p => {
   try { readFileSync(p, 'utf8'); return true } catch { return false }
 })
+
+/** 文档里出现但不是命令名的词 */
+const IGNORE = new Set([
+  'read', 'write', 'list', 'get', 'set', 'image', 'contact', 'line', 'fetch', 'from', 'json',
+  'md', 'txt', 'html', 'excel', 'zip', 'raw', 'file', 'files', 'text', 'word', 'pdf', 'ppt',
+  'src', 'weflow', 'cli', 'mcp', 'tool', 'tools', 'name', 'id', 'key', 'keys', 'path', 'dir',
+  'the', 'and', 'for', 'with', 'use', 'when', 'this', 'that', 'not', 'all', 'new', 'old',
+  'ts', 'js', 'py', 'sh', 'yaml', 'yml', 'toml', 'csv', 'xml', 'sql', 'db', 'api', 'url',
+  'version', 'schema', 'compat', 'capability', 'capabilities', 'workflow', 'workflows',
+  'safety', 'primitive', 'primitives', 'agentversion', 'compatibility',
+])
 
 function help(args: string[]): string {
   try {
@@ -78,7 +116,7 @@ function subCommands(top: string): Set<string> {
 
 /**
  * 按 Markdown 规则数一行的表格列数。
- * **不能直接 `split('|')`**：单元格里转义的 `\\|` 与代码跨度里的 `|`
+ * **不能直接 `split('|')`**：单元格里转义的 `\|` 与代码跨度里的 `|`
  * 都不是分隔符——早期版本就是在这里数错，把正确行报成了不一致。
  */
 function cellCount(line: string): number {
@@ -96,55 +134,12 @@ function cellCount(line: string): number {
   return cols - 1
 }
 
-/**
- * LearnHarness 中文版（`lh`）的命令与 MCP 工具。
- *
- * **它不是 `weflow-cli` 的子命令**——在 `learnharness-zh/bin/lh.mjs` 里，
- * 是个独立 CLI。早先的守卫只扫 `cli.cjs`，于是整个 `lh` 命令面在文档里
- * 一个字没写也没人发现——**守卫自己就是漏检的根源**。
- */
-function lhCommands(): Set<string> {
-  const src = readFileSync(join(ROOT, 'learnharness-zh', 'bin', 'lh.mjs'), 'utf8')
-  // **只取 commands 对象块内**：全文扫 `^\tname(` 会把函数体里的
-  // `out(` / `fail(` 也算进来（实测 16 个里 2 个是假的）。
-  const start = src.indexOf('const commands = {')
-  const end = src.indexOf('\n};', start)
-  const block = start >= 0 && end > start ? src.slice(start, end) : ''
-  const out = new Set<string>()
-  for (const m of block.matchAll(/^\t(?:async )?([a-z][a-z0-9]*)\(/gm)) out.add(m[1])
-  return out
-}
-
-function lhTools(): Set<string> {
-  const src = readFileSync(join(ROOT, 'learnharness-zh', 'mcp', 'server.mjs'), 'utf8')
-  const out = new Set<string>()
-  for (const m of src.matchAll(/name:\s*"([a-z_][a-z0-9_]*)"/g)) out.add(m[1])
-  return out
-}
-
-/** 文档里出现但不是命令名的词（目录名、文件名、协议名、字段名） */
-const IGNORE = new Set([
-  'read', 'write', 'list', 'get', 'set', 'image', 'contact', 'line', 'fetch', 'from', 'json',
-  'md', 'txt', 'html', 'excel', 'zip', 'raw', 'file', 'files', 'text', 'word', 'pdf', 'ppt',
-  'src', 'weflow', 'cli', 'mcp', 'tool', 'tools', 'name', 'id', 'key', 'keys', 'path', 'dir',
-  'the', 'and', 'for', 'with', 'use', 'when', 'this', 'that', 'not', 'all', 'new', 'old',
-  'ts', 'js', 'py', 'sh', 'yaml', 'yml', 'toml', 'csv', 'xml', 'sql', 'db', 'api', 'url',
-  'lh', 'bin', 'lib', 'zh', 'test', 'scripts', 'learnharness-zh', 'zh-map', 'ui-strings',
-  'smoke', 'client', 'message_update', 'turn-settled', 'error', 'ok', 'status', 'sample',
-  'sent', 'settled', 'events', 'chatid', 'base', 'timeout', 'kind', 'weak', 'goal', 'level',
-  'minutes', 'topic', 'title', 'body', 'content', 'type', 'text',
-  'node', 'zh-scan', 'zh-apply', 'server', 'dsh', 'chats',
-])
-
 function isSeparator(line: string): boolean {
   const s = line.strip ? line.strip() : line.trim()
   if (!s.startsWith('|')) return false
   const body = s.replace(/[|:\s]/g, '')
   return body.length > 0 && !/[^-]/.test(body)
 }
-
-const lhCmds = lhCommands()
-const lhToolNames = lhTools()
 
 test('skill 文档里的命令名都真实存在', () => {
   const top = topCommands()
@@ -157,20 +152,44 @@ test('skill 文档里的命令名都真实存在', () => {
     for (let i = 0; i < lines.length; i++) {
       const s = lines[i].trim()
       if (!s.startsWith('|') || !s.endsWith('|')) continue
-      // 只看**表格第一列**——那里才是命令名
       const first = s.slice(1).split('|')[0].trim()
+      // 第一列若是文件路径（带扩展名）就跳过——那是"相关文件"表，不是命令表。
+      // 用扩展名判定而不是 '/'：`skill list/show/check` 是合并写法，不能误伤。
+      if (first.includes('.')) continue
       for (const raw of first.split('/')) {
-        const m = /^`?([a-z][a-z0-9_-]*)`?/.exec(raw.trim())
+        const m = /^`?([a-zA-Z][a-zA-Z0-9_-]*)`?/.exec(raw.trim())
         if (!m) continue
         const name = m[1]
         if (IGNORE.has(name)) continue
         if (top.has(name) || allSubs.has(name) || TOOL_NAMES.has(name)) continue
-        if (lhCmds.has(name) || lhToolNames.has(name)) continue
+        if (WORKFLOW_NAMES.has(name) || CONFIG_KEYS.has(name)) continue
+        if (READ_CAP_NAMES.has(name) || CAP_SECTION_NAMES.has(name)) continue
+        if (SAFETY_FIELD_NAMES.has(name)) continue
         problems.push(`${f}:${i + 1} "${name}" 不是真实存在的命令或工具`)
       }
     }
   }
   assert.deepEqual(problems, [], `skill 文档里有对不上的名字：\n${problems.join('\n')}`)
+})
+
+test('源头有的能力，文档里也得有（防漏写）', () => {
+  // 「文档里写的名字都存在」只查**写多的**，**抓不到漏写的**——
+  // 一整套能力全都没写，在那条检查下完全合法。必须反向查一遍。
+  const cases: [string, string[], string][] = [
+    [join(SKILL, 'references', 'capabilities.md'), [...WORKFLOW_NAMES], 'capabilities 的工作流'],
+    [join(SKILL, 'references', 'config.md'), [...CONFIG_KEYS], '配置键'],
+    [join(SKILL, 'references', 'assistant-tools.md'), [...TOOL_NAMES], '助手工具'],
+  ]
+
+  const problems: string[] = []
+  for (const [doc, names, label] of cases) {
+    let text = ''
+    try { text = readFileSync(doc, 'utf8') } catch { problems.push(`缺少文档: ${doc}`); continue }
+    for (const n of names) {
+      if (!text.includes(n)) problems.push(`${doc}: 漏了${label} "${n}"`)
+    }
+  }
+  assert.deepEqual(problems, [], `文档漏写：\n${problems.join('\n')}`)
 })
 
 test('skill 的 Markdown 表格列数与表头一致', () => {
@@ -214,6 +233,8 @@ test('skill 里提到的关键选项真实存在', () => {
     ['messages', '--limit'],
     ['sessions', '--limit'],
     ['pdf-notes', '--ocr-only'],
+    ['plugin', 'doctor'],
+    ['plugin', 'run'],
   ]
   const problems: string[] = []
   for (const [cmd, opt] of checks) {
@@ -221,30 +242,6 @@ test('skill 里提到的关键选项真实存在', () => {
     if (!h.includes(opt)) problems.push(`${cmd} 没有 ${opt} 这个选项`)
   }
   assert.deepEqual(problems, [], problems.join('\n'))
-})
-
-test('lh 的每个命令与 MCP 工具都在文档里（防漏写）', () => {
-  // 「文档里写的名字都存在」只查**写多的**，**抓不到漏写的**——
-  // README 曾漏掉整个 `lh new`，而旧守卫一声不响。
-  // 所以必须反向查：源码里有的，文档里也得有。
-  const docs = [
-    join(SKILL, 'references', 'learnharness.md'),
-    join(ROOT, 'learnharness-zh', 'dsh', 'SKILL.md'),
-  ].filter(p => { try { readFileSync(p, 'utf8'); return true } catch { return false } })
-
-  assert.ok(docs.length >= 2, 'lh 文档不存在')
-
-  const problems: string[] = []
-  for (const doc of docs) {
-    const text = readFileSync(doc, 'utf8')
-    for (const c of lhCmds) {
-      if (!text.includes(`lh ${c}`)) problems.push(`${doc}: 漏了 lh 命令 "${c}"`)
-    }
-    for (const tool of lhToolNames) {
-      if (!text.includes(tool)) problems.push(`${doc}: 漏了 MCP 工具 "${tool}"`)
-    }
-  }
-  assert.deepEqual(problems, [], `lh 文档漏写：\n${problems.join('\n')}`)
 })
 
 test('skill 的「何时使用」表覆盖了全部顶层命令', () => {
@@ -260,4 +257,10 @@ test('skill 的「何时使用」表覆盖了全部顶层命令', () => {
   const missing = [...top].filter(c => !mentioned.has(c) && !EXCLUDE.has(c))
   assert.deepEqual(missing, [],
     `这些命令没进「何时使用」表，agent 不会想到去用：${missing.join(', ')}`)
+})
+
+test('skill 正文在微信助手的 8192 字上限内', () => {
+  // 超过上限时 `read_skill` 会截断——助手读到的是半截文档。
+  const text = readFileSync(join(SKILL, 'SKILL.md'), 'utf8')
+  assert.ok(text.length <= 8192, `SKILL.md ${text.length} 字，超出 8192 上限 ${text.length - 8192} 字`)
 })

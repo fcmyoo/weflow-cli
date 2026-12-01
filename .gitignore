@@ -43,10 +43,6 @@ scripts/regen_wsl_keys.mjs
 !OPERATIONS.md
 !skills/
 !skills/**/*.md
-# LearnHarness 中文版里的 skill（README 目录树承诺过 dsh/SKILL.md，此前一直没进版本库，
-# 因为 `*.md` 的全局规则把它挡在了外面——**目录树是承诺，不是事实**）
-!learnharness-zh/dsh/
-!learnharness-zh/**/*.md
 !docs/PROJECT_STATE.md
 !docs/PROJECT_LAYOUT.md
 !docs/NT_DATABASES.md

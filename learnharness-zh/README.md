@@ -14,7 +14,7 @@
 | 摩擦 | 这里的处理 |
 |---|---|
 | 提示词与措辞是英文语境，术语、教材口径对不上 | `zh/教学法-中文版.md` + `zh/prompts/zh-CN-教学提示词.md`，把"一次一个推理步"落到课标/考纲/教材版本/错题本这些具体动作上 |
-| 只能开桌面 App 点着用，AI 调不动 | `bin/lh.mjs`：14 个命令，输出 JSON，任何 agent 都能调 |
+| 只能开桌面 App 点着用，AI 调不动 | `bin/lh.mjs`：11 个命令，输出 JSON，任何 agent 都能调 |
 | 界面全英文 | `zh/ui-strings.json`（自动盘点的 468 条待译串）+ `scripts/zh-apply.mjs`（可预演、可回滚的替换） |
 
 ---
@@ -64,9 +64,8 @@ node bin/lh.mjs ask <chatId> "我没懂第二步：为什么切线斜率就是�
 
 | 命令 | 作用 |
 |---|---|
-| `lh health` | 探活 + 数模型（`models:0` 说明没配模型，**或连的不是 LH**——用 `lh list` 再确认一次） |
+| `lh health` | 探活 + 数模型（`models:0` 说明没配模型） |
 | `lh models` / `lh list` / `lh show <id>` / `lh graph` | 只读查询 |
-| `lh new --title=… [--kind=practice]` | 新建空会话（不发言） |
 | `lh lesson --topic=… [--goal=… --level=… --minutes=30 --kind=practice]` | 建会话 + 中文开场 + 等首轮回复 |
 | `lh ask <id> "文本"` | 发一条并等到本轮结束，返回老师回复 |
 | `lh send <id> "文本"` | 只发不等 |
@@ -76,12 +75,6 @@ node bin/lh.mjs ask <chatId> "我没懂第二步：为什么切线斜率就是�
 | `lh clarify <id> "补充"` | 追问 |
 
 统一约定：默认输出单行 JSON，`--json` 缩进；失败 `{ok:false,error,status}` 且 exit 1。
-
-> **带值的旗标必须用等号**：`--topic=导数`。写成 `--topic 导数` 会**静默**把主题变成
-> `true` 并把「我想学：true」发给老师——不报错、不退出。
-
-命令共 **14 个**（本表 13 个 + `lh help`）。`lh --help` 把 `show`/`graph` 合并成一行显示，
-所以它列出 13 行——**以本表为准**。
 
 ---
 

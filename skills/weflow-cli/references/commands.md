@@ -158,7 +158,11 @@
 | `mcp-config` | 只读 | 输出 MCP 配置，接进 Claude Code 等客户端 | `-o <文件>` `--json-result` |
 | `skill list/show/check` | 只读 | 本机 SKILL.md 技能包的发现与体检。`skill list` 的描述行是**压缩过的**（gist + 触发条件），不是原文——要看全文用 `skill show <id>` | `--query` `--json` |
 | `scene list/show/add/remove/enable/disable/bind/unbind` | 混合 | 会话场景（按会话生效的提示词预设） | `--id` `--name` `--keywords` `--scene` `--dry-run` `--yes` |
-| `plugin list/add/remove/enable/disable/trust/untrust/doctor` | 混合 | MCP 工具插件（进程外运行，默认逐次确认） | `--yes` `--json` |
+| `plugin list/add/remove/enable/disable/trust/untrust/doctor/run` | 混合 | MCP 工具插件（进程外运行，默认逐次确认） | `--yes` `--json` |
+| `plugin add <目录>` | 写盘 | 注册一个插件目录（该目录里要有 `weflow-plugin.json`） | `--yes` `--json` |
+| `plugin doctor` | 只读 | **逐个启动插件并报告**：能否连通、有哪些工具、声明了什么。插件起不来时它的工具**根本不会出现在工具表里**——表现为「工具不存在」而不是报错，所以先跑它 | `--json` |
+| `plugin trust <id>` | 写盘 | 信任该插件：调用它的工具不再需要 confirm（**这是放宽安全边界**，别顺手做） | `--yes` `--json` |
+| `plugin run <id>` | 写盘·联网·Key | 跑一次**知识源插件**：产出卡片，交给知识库消费端读一遍 | `--yes` `--json` |
 
 ## 9. 系统管理
 

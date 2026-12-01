@@ -1,8 +1,7 @@
 ---
 name: weflow-cli
 description: >
-  直接调用 weflow-cli 查询、导出与分析本机微信数据，并可调用 LearnHarness 中文版
-  （lh）做学科技能。用于：查微信聊天记录、按人或按群搜索消息、
+  直接调用 weflow-cli 查询、导出与分析本机微信数据。用于：查微信聊天记录、按人或按群搜索消息、
   导出聊天记录为 HTML/Excel/Markdown/JSON/TXT、生成公众号日报、检索微信收藏、查朋友圈、
   语义搜索知识库与聊天、提取待办、微信读书书架与笔记、关系分析（谁在等我回话/关系温度/
   欠账清单/生意线索）、带引用的问答、公众号观点时间线、红包转账流水、
@@ -13,8 +12,7 @@ description: >
   微信群、群成员、公众号、订阅号、收藏、朋友圈、聊天图片、聊天文件、
   头像、红包、转账、知识库、语义检索、待办清单、微信读书、读书笔记、
   关系分析、共同群、引荐人、证据包、引用转发、读文档、Word、Excel、PPT、PDF、
-  联网搜索、助手记忆、记忆修复、Obsidian、笔记、知识卡、
-  LearnHarness、lh、学一个知识点、错题本、复习、练习题、开课。
+  联网搜索、助手记忆、记忆修复、Obsidian、笔记、知识卡。
 ---
 
 # weflow-cli
@@ -42,7 +40,6 @@ description: >
 | **统计报告**：月报、年报、消费报告、学习回顾、判断层 | `report` `annual-report` `chat-stats` `review` `decide` `replay` |
 | **环境与权限**：体检、初始化、密钥、配置、登录、收发、黑白名单、审计 | `check` `setup` `init` `dbkey` `scan` `capture-passphrase` `config` `login-wechat` `logout-wechat` `send` `listen` `whitelist` `blacklist` `audit` `import` |
 | **接入**：MCP 配置、能力清单 | `mcp-config` `capabilities` |
-| **学科技能**（另一套封装 `learnharness-zh/`）：学主题、要练习题、复盘成错题本 | `lh`（见下节） |
 
 **不用于**：代替用户发送消息（除非用户明确要求且用 `draft --pick N --send`）、
 访问他人账号数据、绕过设备权限。
@@ -59,6 +56,15 @@ description: >
 > 工具面**随本机配置变化**（没配 embedding key 就没有语义检索）。
 > 查实际可用：`weflow-cli capabilities --json`。
 > 助手侧的命令名是 `mcp__weflow-cli__<工具名>`。
+
+### 插件（`plugin`）
+
+把**外部 MCP server** 的工具并进工具面（进程外运行，**默认逐次确认**）：
+`plugin list` `plugin add <目录>` `plugin doctor` `plugin trust <id>` `plugin run <id>`。
+
+**插件起不来时，它的工具根本不会出现在工具表里**——表现为"工具不存在"而不是报错。
+先跑 `plugin doctor`（逐个启动并报告能否连通、有哪些工具、声明了什么）。
+细节见 `references/commands.md`。
 
 ## 两条路：CLI 命令，还是问助手
 
@@ -102,23 +108,6 @@ weflow-cli skill check --json         # 体检：读不出的、描述缺失的�
   描述只讲「这是什么」的技能，模型不会去用。写「Use when the user asks for X」
   比写「X 的详细说明」有用得多。
 - `skill check` 会报出**没有 description** 的技能——那种技能模型基本不会用。
-
-### 另有一套：`lh`（LearnHarness 中文版）
-
-本仓库还有**第二套封装** `learnharness-zh/`，管**学科技能**（学主题、要练习题、
-复盘成错题本）——与微信数据无关。
-
-```bash
-node learnharness-zh/bin/lh.mjs health                           # 先探活
-node learnharness-zh/bin/lh.mjs lesson --topic=导数 --level=高一  # 开课
-node learnharness-zh/bin/lh.mjs ask <chatId> "我没懂第二步"      # 接着聊
-```
-
-- **旗标值必须用等号**（`--topic=导数`）：写 `--topic 导数` 会**静默**把主题变成
-  `true`，把「我想学：true」发给老师——不报错、不退出。
-- **它需要 LearnHarness 实例在跑**（`LH_BASE_URL`，默认 `http://127.0.0.1:3000`）。
-  `health` 返回 `models:0` 可能是没配模型，**也可能是连错了服务**。
-- 14 个命令、7 个 MCP 工具、SSE 协议见 `references/learnharness.md`。
 
 ## 第 0 步：先探测，再调用
 
@@ -219,15 +208,24 @@ stdout 本身是干净的 JSON——**不要把 stderr 合并进 stdout 去解�
 ## 能力清单
 
 **不写死**——用 `weflow-cli capabilities --json` 现场查（preflight 已包含）。
-`read.<能力>.cli` 是当前版本支持的命令路径，`mcp` 是对应 MCP 工具名，
-`safety` 段记录哪些要 `confirm`、哪些写文件、哪些调云端模型。
+它有**七段**：`read`（能读哪些数据）、**`workflows`（31 条端到端工作流**——
+每条给出 preview / execute / **要不要用户确认** / **能不能自动跑**）**、
+`primitives`（有 CLI 但故意不给 MCP 的能力，附原因）**、`safety`**（MCP 暴露面、
+哪些工具写文件、哪些调云端、消息条数上限）、`compatibility`（实测过的微信版本）、
+`schema` / `version` / `agentVersion`。
+
+**`workflows` 段是 agent 的行为契约**——哪条要先预览、哪条要用户点头、
+哪条**不能由机器代做**（如 `init` 必须用户本人交互，工具不能代劳）。
+逐条见 `references/capabilities.md`；**配置项**（66 个键，含默认值与加密标记）
+见 `references/config.md`。
 
 命令详解见 `references/commands.md`，助手工具见 `references/assistant-tools.md`，
-LearnHarness 见 `references/learnharness.md`，端到端配方见 `references/workflows.md`，
-报错排查见 `references/troubleshooting.md`。
+端到端配方见 `references/workflows.md`，报错排查见 `references/troubleshooting.md`。
 
 > **清单会随版本漂**（CLI 70+ 顶层命令、120 子命令，助手另有 39 个工具）。命令面一变就重跑：
-> `npx tsx skills/weflow-cli/scripts/gen-assistant-tools.ts`（重新生成工具清单）
+> `npx tsx skills/weflow-cli/scripts/gen-assistant-tools.ts`（助手工具清单）
+> `npx tsx skills/weflow-cli/scripts/gen-capabilities-index.ts`（能力清单七段）
+> `npx tsx skills/weflow-cli/scripts/gen-config-keys.ts`（配置键表）
 > `npx tsx skills/weflow-cli/scripts/validate-skill-docs.ts`（校验名字都真实存在）
 > 后者会检查命令名/工具名是否存在、表格列数是否与表头一致、关键选项是否还在。
 > **文档里的名字写错，agent 会一直去调不存在的命令，而文档不会报错。**

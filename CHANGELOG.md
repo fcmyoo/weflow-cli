@@ -61,6 +61,35 @@ All notable user-facing changes are recorded here. This project follows [Semanti
 
 ## Unreleased（fork 本地，未发布）
 
+- **skill 补齐 weflow-cli 自身的两块能力面——此前一块都没写**。
+  用户指出「我说的 skill 是 weflow-cli 的 skill」，此前的补全**方向偏了**。
+  重新按 weflow-cli 自身的能力面盘，量出两个真缺口：
+
+  | 缺口 | 此前 | 现在 |
+  |---|---|---|
+  | `capabilities --json` 的七段 | 只用了 `read` 段 | **全七段**，逐段说明各回答什么问题 |
+  | **`workflows` 段（31 条端到端工作流）** | **一条都没写** | 逐条列出 preview / execute / 要不要用户确认 / **能不能自动跑** |
+  | 配置键 | 只提过 3 个 | **66 个**，含默认值、注释、加密标记 |
+
+  **`workflows` 段是 agent 的行为契约**——哪条流程要先预览、哪条要用户点头、
+  哪条**不能由机器代做**（`init`、捕获口令、前台收发消息必须用户本人交互）。
+  这些信息项目自己早就整理在 `capabilities --json` 里了，缺的只是 skill 指路。
+
+  两份新文档都由**脚本从源码生成**，不手抄：
+  - `references/capabilities.md` ← `scripts/gen-capabilities-index.ts`
+  - `references/config.md` ← `scripts/gen-config-keys.ts`
+    （键名、默认值、注释、加密标记全部从 `src/services/configService.ts` 解析）
+
+- **文档校验改成双向**。原来只查「文档里提到的名字都存在吗」——**只查写多的**，
+  抓不到漏写的。现补「源头（源码 / capabilities）有的，文档里也得有」，
+  并对三份生成文档（能力清单 / 配置键 / 助手工具）逐个做完整性检查。
+  负对照已验证：整行删掉一个配置键，检查立刻报「漏了配置键 vaultRepo」。
+
+- **补 `plugin` 机制细节**：子命令表漏了 `plugin run`（知识源插件）；
+  另说明**插件起不来时它的工具根本不会出现在工具表里**（表现为"工具不存在"而不是报错），
+  所以先跑 `plugin doctor`。
+
+
 - **skill 现在覆盖 LearnHarness 中文版（`lh`）——此前整套命令面一个字都没写**。
   本仓库有**两套封装**：`weflow-cli`（管微信数据）与 `learnharness-zh/`（管学科技能）。
   之前的 skill 只写了前者——`lh` 的 **14 个命令 + 7 个 MCP 工具**在文档里零覆盖，
