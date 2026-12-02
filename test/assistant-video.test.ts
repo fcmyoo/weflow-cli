@@ -24,7 +24,7 @@ const {
   TOOL_REQUIREMENTS,
 } = await import('../src/services/assistantTools.js')
 const { configService } = await import('../src/services/configService.js')
-const { describeVideo, videoModel } = await import('../src/services/visionService.js')
+const { describeVideo, videoModel, videoPrompt } = await import('../src/services/visionService.js')
 
 const tmp = mkdtempSync(join(tmpdir(), 'weflow-video-test-'))
 const videoPath = join(tmp, 'sample.mp4')
@@ -110,6 +110,28 @@ test('strict 模式下工具自己拒绝，并且说清怎么改', async () => {
 
 test('视觉模型的默认选型是 Qwen3-VL-30B-A3B——只有它真正做多帧时序理解', async () => {
   assert.equal(videoModel(), 'Qwen/Qwen3-VL-30B-A3B-Instruct')
+})
+
+test('默认提问站在拍摄者视角，而不是把画面当说明书逐项描述', async () => {
+  // 这条钉的是**视角**：微信视频是某人自己拍了发给别人看的，用户想知道
+  // 「拍的人当时在干什么、他看到了什么」，而拍摄者本人通常不在画面里。
+  // 只问「谁在哪干什么」，模型会答画面主体（「一名男子在整理蔬菜」）——
+  // 事实没错，但不是用户问的事。改回这种问法就等于回退。
+  const orig = configService.get('visionVideoPrompt')
+  try {
+    ;(configService as any).config.visionVideoPrompt = ''
+    const p = videoPrompt()
+    assert.match(p, /拍视频的人/, '要把拍摄者作为叙述主语')
+    assert.match(p, /他看到了什么|他在那儿看到了什么/, '要问拍摄者看到了什么')
+    // 指代纪律：两处都用「他」会指混拍摄者与被拍者
+    assert.match(p, /指代/, '要明确要求区分指代')
+    // 防编造：判断不出拍摄者在干什么时必须允许不提，不能给监控画面安一个路人
+    assert.match(p, /不提拍摄者|不要提拍摄者/, '判断不出时要有退路')
+    // 上一轮修好的文字纪律不能被这次改动挤掉
+    assert.match(p, /完全不要提文字/, '文字条款要保持条件式')
+  } finally {
+    ;(configService as any).config.visionVideoPrompt = orig
+  }
 })
 
 test('描述里必须标明这是视觉模型说的，且提醒可能有误', async () => {
