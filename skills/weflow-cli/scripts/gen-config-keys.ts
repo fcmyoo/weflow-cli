@@ -119,6 +119,7 @@ const GROUP_OF: Record<string, string> = {
   judgeLocalUrl: 'AI 引擎与密钥', judgeEndpoint: 'AI 引擎与密钥',
   localModel: 'AI 引擎与密钥', aiBaseUrl: 'AI 引擎与密钥', aiModel: 'AI 引擎与密钥',
   aiApiKey: 'AI 引擎与密钥', wereadApiKey: 'AI 引擎与密钥',
+  visionVideoModel: 'AI 引擎与密钥', visionVideoPrompt: 'AI 引擎与密钥',
   embeddingProvider: '语义检索',
   assistantPrivacy: '助手', assistantWhitelist: '助手', assistantGroupWhitelist: '助手',
   assistantGroupRequireMention: '助手', assistantFastRoute: '助手', assistantLexiconRoute: '助手',

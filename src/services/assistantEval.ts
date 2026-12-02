@@ -1116,6 +1116,10 @@ export const EVAL_UNCOVERED: Record<string, string> = {
   read_file: '结构性（按结果判，不是按工具判）：读任意文件是 L1 提权能力，评测框架按用例隔离，'
     + '表达不了"先 escalate 再 read_file"的跨轮提权链，所以 mustCall 在这里会误杀——'
     + '它的语义（路径安全 / 截断 / 三级边界）由 `assistant-privilege.test.ts` 直接测纯函数覆盖。',
+  look_at_video: '结构性（按结果判，不是按工具判）+ **第二个出网出口**：视频要离开本机交给视觉模型'
+    + '（硅基流动），评测只允许模型那一次调用离开进程，跑不了。'
+    + '它的语义（md5 解析、目录定位、抽帧降级、描述要标出处）由 `read_video_test.py`（17 项）与 '
+    + '`assistant-video.test.ts`（11 项）直接测纯函数覆盖。',
 }
 
 export interface Observation {

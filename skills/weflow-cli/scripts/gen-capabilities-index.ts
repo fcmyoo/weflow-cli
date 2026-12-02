@@ -227,7 +227,7 @@ out += `\n\n> 换微信版本后**先跑 \`weflow-cli check\`**——这一段�
 |---|---|
 | \`scripts/gen-capabilities-index.ts\` | 生成本文件的脚本 |
 | \`references/commands.md\` | 命令与选项全表 |
-| \`references/assistant-tools.md\` | 助手侧 39 个工具（同样由脚本生成） |
+| \`references/assistant-tools.md\` | 助手侧 40 个工具（同样由脚本生成） |
 | \`references/config.md\` | 配置键全表 |
 `
 

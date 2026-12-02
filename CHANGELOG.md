@@ -78,6 +78,21 @@ All notable user-facing changes are recorded here. This project follows [Semanti
   修法：取 **create_time 最大**的那条——助手侧展示消息也是按时间排的，
   `get_messages` 给出的 `[图片 #N]` 指的是用户眼前那条最新的。
 
+- **助手能"看懂"聊天里的视频了**（新增 `look_at_video`）。此前助手只能看图——
+  视频消息在 `get_messages` 里渲染成 `[视频]`，既没有句柄也没有工具，
+  **协议里有、磁盘上有、模型 API 里也有，唯独助手这条路是断的**。
+  - **图片与视频走的是两条路**：图片由助手主模型直接看；视频不行——
+    **DeepSeek 的 API 不接受 `video_url`**（实测 422），所以视频由**独立的视觉模型**
+    （默认 `Qwen/Qwen3-VL-30B-A3B-Instruct`，硅基流动）理解，**描述以文本回灌**给主模型。
+    模型选型是实测出来的：只有它真正做多帧时序理解（8B 只取中间帧、32B 不支持 video_url、
+    Omni 漏字漏位还幻觉）。
+  - **取视频**：新增 `scripts/read_video.py`。视频的 md5 在 `packed_info_data` 列
+    （不在消息正文里），文件靠扫 `msg/video/<月份>/` 定位——
+    **不能只信 `hardlink.db`**（本机 5568 个 mp4，那张表只有 486 行）。
+  - **取不到是常态**：微信会定期清理旧视频（实测 43487 条视频消息里只剩 3444 条还有文件），
+    工具会把这句说清楚。一轮最多一段；`strict` 隐私模式下整个工具不可用。
+  - 新增配置键 `visionVideoModel` / `visionVideoPrompt`。
+
   另测出并修正了一个我原先的**错误先验**：以为 DeepSeek 官方 API 不接受 `image_url`，
   实测**它接受且真能看懂**——发一张「蓝底红圆在左」和一张「蓝底红圆在右」，
   模型两次都答对了左右位置；发纯色图它答对颜色，不发图它明说「当前对话中没有收到图片」。

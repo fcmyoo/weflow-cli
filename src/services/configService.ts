@@ -52,6 +52,21 @@ interface CliConfig {
   dashscopeApiKey: string
   // 硅基流动（SiliconFlow）API Key —— 语义检索的 embedding 默认用它（免费 BAAI/bge-m3）
   siliconflowApiKey: string
+  /**
+   * 视频理解用的视觉模型（走硅基流动）。**与助手主模型分开**：
+   * DeepSeek 的 API **不接受 `video_url`**（实测 422：`unknown variant video_url`），
+   * 而助手主模型默认就是 DeepSeek——所以"读视频"这件事只能由另一台模型做：
+   * 视频先交给 Qwen3-VL 描述，**描述文本**再回灌给主模型。
+   *
+   * 默认值 Qwen3-VL-30B-A3B-Instruct：实测只有它真正做多帧时序理解
+   * （8B 只取中间帧、32B 不支持 video_url、Omni 漏字漏位还幻觉）。
+   */
+  visionVideoModel: string
+  /**
+   * 视频理解的视觉提问模板。留空用内置默认。
+   * 之所以做成配置：不同场景要问的东西不一样（"这是拍的什么" vs "把画面里的字抄出来"）。
+   */
+  visionVideoPrompt: string
   // 语义检索用哪家 embedding：siliconflow（默认，免费 bge-m3）/ dashscope。换这家必须重建索引
   embeddingProvider: string
   // MiniMax 开放平台 API Key —— 语音转写（asr-1.0）用它；与 DashScope 二存一即可
@@ -137,7 +152,7 @@ const CONFIG_DIR = join(homedir(), '.weflow-cli')
 const CONFIG_FILE = join(CONFIG_DIR, 'config.json')
 
 export class ConfigService {
-  private config: CliConfig = { dbPath: '', wxid: '', decryptKey: '', decryptKey3x: '', dataVersion: '', dbPath3x: '', ntDbPath: '', ntKey: '', ntSalt: '', dbKeyMap: '', contactDbPath: '', contactKey: '', contactSalt: '', wechatOcToken: '', wechatOcAccountId: '', wechatOcBaseUrl: '', wechatOcSyncBuf: '', wechatOcContextTokens: '', wechatMediaDownload: 'false', whitelist: [], blacklist: [], whitelistEntries: [], blacklistEntries: [], vaultRepo: '', aiEngine: 'deepseek', wereadApiKey: '', deepseekApiKey: '', typesafeApiKey: '', dashscopeApiKey: '', siliconflowApiKey: '', embeddingProvider: 'siliconflow', minimaxApiKey: '', judgeProvider: 'native', openrouterApiKey: '', openrouterJudgeModel: '', judgeLocalUrl: '', judgeEndpoint: '', snsDbPath: '', snsKey: '', snsSalt: '', favDbPath: '', favKey: '', favPassphrase: '', emoticonSeed: '', assistantPrivacy: 'open', localModel: '', aiBaseUrl: '', aiModel: '', aiApiKey: '', assistantWhitelist: '', assistantGroupWhitelist: '', assistantGroupRequireMention: 'true', assistantFastRoute: 'off', assistantLexiconRoute: 'on', assistantPanelUser: '', quickReplyContacts: '', skillDirs: '', skillDisabled: '', dailySources: '', dailySourceCategories: '', dailyExcludeTopics: '', dailyAiEnabled: 'true', dailyKeepImages: 'false', dailyMaxFailureRate: '', dailyMailTo: '', assistantJevDoubleCheck: 'off' }
+  private config: CliConfig = { dbPath: '', wxid: '', decryptKey: '', decryptKey3x: '', dataVersion: '', dbPath3x: '', ntDbPath: '', ntKey: '', ntSalt: '', dbKeyMap: '', contactDbPath: '', contactKey: '', contactSalt: '', wechatOcToken: '', wechatOcAccountId: '', wechatOcBaseUrl: '', wechatOcSyncBuf: '', wechatOcContextTokens: '', wechatMediaDownload: 'false', whitelist: [], blacklist: [], whitelistEntries: [], blacklistEntries: [], vaultRepo: '', aiEngine: 'deepseek', wereadApiKey: '', deepseekApiKey: '', typesafeApiKey: '', dashscopeApiKey: '', siliconflowApiKey: '', visionVideoModel: 'Qwen/Qwen3-VL-30B-A3B-Instruct', visionVideoPrompt: '', embeddingProvider: 'siliconflow', minimaxApiKey: '', judgeProvider: 'native', openrouterApiKey: '', openrouterJudgeModel: '', judgeLocalUrl: '', judgeEndpoint: '', snsDbPath: '', snsKey: '', snsSalt: '', favDbPath: '', favKey: '', favPassphrase: '', emoticonSeed: '', assistantPrivacy: 'open', localModel: '', aiBaseUrl: '', aiModel: '', aiApiKey: '', assistantWhitelist: '', assistantGroupWhitelist: '', assistantGroupRequireMention: 'true', assistantFastRoute: 'off', assistantLexiconRoute: 'on', assistantPanelUser: '', quickReplyContacts: '', skillDirs: '', skillDisabled: '', dailySources: '', dailySourceCategories: '', dailyExcludeTopics: '', dailyAiEnabled: 'true', dailyKeepImages: 'false', dailyMaxFailureRate: '', dailyMailTo: '', assistantJevDoubleCheck: 'off' }
 
   /** 本进程修改过、待回写的字段 (多进程并发写保护) */
   private dirty = new Set<keyof CliConfig>()
@@ -193,6 +208,8 @@ export class ConfigService {
           typesafeApiKey: data.typesafeApiKey || '',
           dashscopeApiKey: data.dashscopeApiKey || '',
           siliconflowApiKey: data.siliconflowApiKey || '',
+          visionVideoModel: data.visionVideoModel || 'Qwen/Qwen3-VL-30B-A3B-Instruct',
+          visionVideoPrompt: data.visionVideoPrompt || '',
           embeddingProvider: data.embeddingProvider || 'siliconflow',
           minimaxApiKey: data.minimaxApiKey || '',
           judgeProvider: data.judgeProvider || 'native',
@@ -444,7 +461,7 @@ export class ConfigService {
   }
 
   clear(): void {
-    this.config = { dbPath: '', wxid: '', decryptKey: '', decryptKey3x: '', dataVersion: '', dbPath3x: '', ntDbPath: '', ntKey: '', ntSalt: '', dbKeyMap: '', contactDbPath: '', contactKey: '', contactSalt: '', wechatOcToken: '', wechatOcAccountId: '', wechatOcBaseUrl: '', wechatOcSyncBuf: '', wechatOcContextTokens: '', wechatMediaDownload: 'false', whitelist: [], blacklist: [], whitelistEntries: [], blacklistEntries: [], vaultRepo: '', aiEngine: 'deepseek', wereadApiKey: '', deepseekApiKey: '', typesafeApiKey: '', dashscopeApiKey: '', siliconflowApiKey: '', embeddingProvider: 'siliconflow', minimaxApiKey: '', judgeProvider: 'native', openrouterApiKey: '', openrouterJudgeModel: '', judgeLocalUrl: '', judgeEndpoint: '', snsDbPath: '', snsKey: '', snsSalt: '', favDbPath: '', favKey: '', favPassphrase: '', emoticonSeed: '', assistantPrivacy: 'open', localModel: '', aiBaseUrl: '', aiModel: '', aiApiKey: '', assistantWhitelist: '', assistantGroupWhitelist: '', assistantGroupRequireMention: 'true', assistantFastRoute: 'off', assistantLexiconRoute: 'on', assistantPanelUser: '', quickReplyContacts: '', skillDirs: '', skillDisabled: '', dailySources: '', dailySourceCategories: '', dailyExcludeTopics: '', dailyAiEnabled: 'true', dailyKeepImages: 'false', dailyMaxFailureRate: '', dailyMailTo: '', assistantJevDoubleCheck: 'off' }
+    this.config = { dbPath: '', wxid: '', decryptKey: '', decryptKey3x: '', dataVersion: '', dbPath3x: '', ntDbPath: '', ntKey: '', ntSalt: '', dbKeyMap: '', contactDbPath: '', contactKey: '', contactSalt: '', wechatOcToken: '', wechatOcAccountId: '', wechatOcBaseUrl: '', wechatOcSyncBuf: '', wechatOcContextTokens: '', wechatMediaDownload: 'false', whitelist: [], blacklist: [], whitelistEntries: [], blacklistEntries: [], vaultRepo: '', aiEngine: 'deepseek', wereadApiKey: '', deepseekApiKey: '', typesafeApiKey: '', dashscopeApiKey: '', siliconflowApiKey: '', visionVideoModel: 'Qwen/Qwen3-VL-30B-A3B-Instruct', visionVideoPrompt: '', embeddingProvider: 'siliconflow', minimaxApiKey: '', judgeProvider: 'native', openrouterApiKey: '', openrouterJudgeModel: '', judgeLocalUrl: '', judgeEndpoint: '', snsDbPath: '', snsKey: '', snsSalt: '', favDbPath: '', favKey: '', favPassphrase: '', emoticonSeed: '', assistantPrivacy: 'open', localModel: '', aiBaseUrl: '', aiModel: '', aiApiKey: '', assistantWhitelist: '', assistantGroupWhitelist: '', assistantGroupRequireMention: 'true', assistantFastRoute: 'off', assistantLexiconRoute: 'on', assistantPanelUser: '', quickReplyContacts: '', skillDirs: '', skillDisabled: '', dailySources: '', dailySourceCategories: '', dailyExcludeTopics: '', dailyAiEnabled: 'true', dailyKeepImages: 'false', dailyMaxFailureRate: '', dailyMailTo: '', assistantJevDoubleCheck: 'off' }
     // clear 意图是全量重置: 所有字段标记为脏, 覆盖磁盘上的全部旧值
     this.dirty = new Set(Object.keys(this.config) as (keyof CliConfig)[])
     this.save()

@@ -1,7 +1,7 @@
 /**
  * 生成 `references/assistant-tools.md`——助手侧工具清单。
  *
- * 为什么需要它：助手有 39 个工具，**CLI 命令里一个对应物都没有**。
+ * 为什么需要它：助手有 40 个工具，**CLI 命令里一个对应物都没有**。
  * skill 里若不写全，agent 根本不知道这些能力存在——
  * 而这份清单会随版本变（工具增删、MCP 排除项调整），手写必然漂。
  *
@@ -41,9 +41,24 @@ const NOTES: Record<string, string> = {
     + '一轮最多看两张；MCP 客户端看不到（那条路只传文本，图没人接）。'
     + '本机取图走 `scripts/read_image.py`——它按 local_id 定位，而 **local_id 只在单个分片内唯一**，'
     + '跨分片重号时脚本取 create_time 最新的那条（与助手侧展示顺序一致）。',
+  look_at_video:
+    '**唯一能让模型"看懂"视频内容的能力**——把视频交给视觉模型，换成一段文字描述回来。'
+    + '**与图片不同**：图片由助手主模型直接看（`look_at_image`），视频不行——'
+    + 'DeepSeek 的 API **不接受 `video_url`**（实测 422），所以视频走「视觉模型描述 → 回灌给主模型」两级结构，'
+    + '最终助手读到的仍是文字。'
+    + '**视觉模型**：默认 `Qwen/Qwen3-VL-30B-A3B-Instruct`（硅基流动）——实测只有它真正做多帧时序理解'
+    + '（8B 只取中间帧、32B 不支持 video_url、Omni 漏字漏位还幻觉）。可用 `visionVideoModel` 换、`visionVideoPrompt` 换提问。'
+    + '**限制**：`strict` 隐私模式下不可用（视频不出本机）；一轮最多一段（视频按体积算钱也按体积算隐私）；'
+    + '需要 `siliconflowApiKey`。'
+    + '**取不到是常态**：微信会定期清理旧视频——本机实测 43487 条视频消息里只剩 3444 条还有文件。'
+    + '本机取视频走 `scripts/read_video.py`——按 local_id 定位（**local_id 只在单个分片内唯一**，'
+    + '跨分片重号时取 create_time 最新的那条），md5 从 `packed_info_data` 里解析，'
+    + '再扫 `msg/video/<月份>/` 定位 mp4（**不能只信 hardlink 表**：本机 5568 个 mp4，表里只有 486 行）。'
+    + '超大的视频（>20MB）自动抽最多 12 帧再看（需要 ffmpeg）。',
   get_messages:
     '读某个会话的消息。**图片消息会渲染成 `[图片 #N]`**——那个 N 就是 `look_at_image` 的 '
-    + '`image` 参数（strict 模式下不带句柄，因为那时看图被禁）。'
+    + '`image` 参数；**视频消息渲染成 `[视频 #N]`**——那个 N 就是 `look_at_video` 的 `video` 参数'
+    + '（strict 模式下两者都不带句柄，因为那时看图/看视频都被禁）。'
     + '`createTime` 是**秒级**。',
   search_chats: '**字面**搜索——按关键词匹配聊天内容。',
   search_semantic: '**语义**搜索——按意思找（需要 embedding 供应商的 key，没配就没有这个工具）。',

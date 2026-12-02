@@ -17,6 +17,7 @@ const { isSafeUrl, stripTags, extractText, extractFromChallengePage,
         availableToolDefs, unavailableToolReason, unavailableCapabilities } =
   await import('../src/services/assistantTools.js')
 const { privacyGate } = await import('../src/services/assistantPrivacy.js')
+const { configService } = await import('../src/services/configService.js')
 
 test('公网 http(s) 链接放行', () => {
   assert.equal(isSafeUrl('https://mp.weixin.qq.com/s/AbC123'), true)
@@ -157,14 +158,25 @@ test('被藏掉的能力要能说出来 —— 否则模型只会说"我没有�
   // 比排序后的结果：这份清单进的是提示词，顺序无关紧要，测试不该依赖字典的声明顺序
   assert.deepEqual(unavailableCapabilities(empty).sort(),
     ['微信读书需要 wereadApiKey',
+     '看视频需要 siliconflowApiKey（视觉模型走硅基流动，DeepSeek 不接受视频）',
      '语义检索需要 embedding key（siliconflowApiKey 或 dashscopeApiKey）',
      '起草回复需要 deepseekApiKey（生成那一步）'].sort())
   // 配上一个就少一条，而且说的还是人话（带配置项名，模型能照着告诉用户怎么配）
   const onlyWeread = (key: string) => (key === 'wereadApiKey' ? 'k' : '')
   assert.deepEqual(unavailableCapabilities(onlyWeread).sort(),
-    ['语义检索需要 embedding key（siliconflowApiKey 或 dashscopeApiKey）',
+    ['看视频需要 siliconflowApiKey（视觉模型走硅基流动，DeepSeek 不接受视频）',
+     '语义检索需要 embedding key（siliconflowApiKey 或 dashscopeApiKey）',
      '起草回复需要 deepseekApiKey（生成那一步）'].sort())
-  assert.deepEqual(unavailableCapabilities(() => 'k'), [], '都配齐了就没得说')
+  // "都配齐了就没得说" —— 但这条断言**依赖当前不是 strict 模式**：
+  // strict 是另一道独立的门（内容不出本机），与 key 配没配无关。
+  // 本机默认就是 strict，所以这里显式把档位设成 balanced 再断言。
+  const origPrivacy = configService.get('assistantPrivacy')
+  try {
+    configService.config.assistantPrivacy = 'balanced'
+    assert.deepEqual(unavailableCapabilities(() => 'k'), [], '都配齐了就没得说')
+  } finally {
+    configService.config.assistantPrivacy = origPrivacy
+  }
 })
 
 test('过滤的理由要说得出是哪一样缺了', () => {

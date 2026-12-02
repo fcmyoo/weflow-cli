@@ -135,12 +135,14 @@ client-local config that is not in version control.
 | `wechat.obsidian_search` | Full-text search inside the user's **Obsidian** vault. Unlike `search_knowledge`, this goes through Obsidian's own index, so notes the user wrote by hand are searchable too. | Obsidian **running** |
 | `wechat.obsidian_read` | Read one note from the Obsidian vault (full body). | Obsidian **running** |
 | `wechat.obsidian_graph` | Vault relations: a note's outgoing/backlinks, or every unresolved `[[link]]` in the vault. | Obsidian **running** |
+| `wechat.look_at_video` | Describe a chat video: hand the local file to a vision model and return its text description. | Decrypted WeChat database, `siliconflowApiKey` config, network |
 
 This table lists the tools shipped today; `weflow-cli mcp-config` prints the authoritative list for the
 installed version. **`wechat.look_at_image` is deliberately not on it**: that tool works by handing the image to
 the assistant's own model through a side channel, and MCP returns only the tool's *text* - the image would go
 nowhere while the reply still said "you can see it now". A tool that cannot do its job on a transport is not
-offered on it (the same rule `unavailableToolReason` applies elsewhere). The chat-data tools share service code with the optional `weflow-cli assistant` WeChat bot, but access is still controlled by the MCP client's permissions and local configuration. The bot and MCP transport are not interchangeable message channels.
+offered on it (the same rule `unavailableToolReason` applies elsewhere). **`wechat.look_at_video` is on it, unlike its image counterpart**, because it returns *text*: the video is described by a separate vision model and the description comes back as the tool's result, so nothing depends on a side channel the MCP transport cannot carry.
+ The chat-data tools share service code with the optional `weflow-cli assistant` WeChat bot, but access is still controlled by the MCP client's permissions and local configuration. The bot and MCP transport are not interchangeable message channels.
 
 ## Plugin tools (`plugin.*`)
 

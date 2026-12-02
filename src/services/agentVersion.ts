@@ -14,6 +14,6 @@
  * 单一真相源：`capabilities --json` 从这里读，用户与脚本都能查询当前安装的版本。
  */
 export const AGENT_VERSION = {
-  version: '1.2.1',
-  released: '2026-12-01',
-  note: 'fork 本地：修 read_image.py 的跨分片 local_id 重号——local_id 只在单个分片内唯一，原实现取首个命中，实测一个群 527 张图片里只有 42% 能取对（拿到的是别的分片里同号的历史消息，助手明明递来一张图却答"不是图片"）；现取 create_time 最新的一条，与助手侧展示顺序一致。同时 skill 补上"看图"入口：look_at_image 是唯一能让模型看见图片内容的能力，而它此前只在 references 的工具表里，主文档没有入口。',} as const
+  version: '1.3.0',
+  released: '2026-12-02',
+  note: 'fork 本地：新增 look_at_video——助手第一次能"看懂"聊天里的视频。图片由主模型直接看，视频不行：DeepSeek 的 API 不接受 video_url（实测 422），所以视频走两级结构：scripts/read_video.py 定位本机文件（视频 md5 在 packed_info_data 列而非消息正文，文件靠扫 msg/video/<月份>/ 定位而非只信 hardlink.db——本机 5568 个 mp4 而该表只有 486 行），交给独立视觉模型 Qwen/Qwen3-VL-30B-A3B-Instruct（实测唯一真正多帧时序理解的：8B 只取中间帧、32B 不支持 video_url、Omni 漏字幻觉），描述以文本回灌给主模型。>20MB 自动抽最多 12 帧（ffmpeg）。一轮一段、strict 模式下禁用；取不到是常态（微信会清理老视频，43487 条视频消息只剩 3444 条有文件）。skill 与文档同步补上视频入口。',} as const

@@ -9,7 +9,7 @@ description: >
   修复助手记忆、头像与表情包、Obsidian 知识库检索、
   把会话/收藏/文章/PDF 整理成知识卡、接 MCP。
   触发词：微信、WeChat、weflow、聊天记录、聊天导出、聊天搜索、聊天分析、
-  微信群、群成员、公众号、订阅号、收藏、朋友圈、聊天图片、聊天文件、
+  微信群、群成员、公众号、订阅号、收藏、朋友圈、聊天图片、聊天视频、聊天文件、
   头像、红包、转账、知识库、语义检索、待办清单、微信读书、读书笔记、
   关系分析、共同群、引荐人、证据包、引用转发、读文档、Word、Excel、PPT、PDF、
   联网搜索、助手记忆、记忆修复、Obsidian、笔记、知识卡。
@@ -29,7 +29,7 @@ description: >
 |---|---|
 | **查聊天**：谁在聊、聊了什么、某人 wxid、群成员、头像、未读 | `sessions` `messages` `contacts` `contact-schema` `avatar` `extras` `sync` `cache` |
 | **收藏 / 朋友圈 / 媒体**：收藏的文章、朋友圈动态、图片文件在哪 | `fav` `sns` `media` `ledger` |
-| **看聊天里的照片**：图里是什么、截图写了什么 | **问助手**（`look_at_image`） |
+| **看聊天里的照片 / 视频**：图里是什么、视频在拍什么 | **问助手**（`look_at_image` / `look_at_video`） |
 | **导出存档**：聊天记录、批量导出、图片视频、表情包、证据包 | `export` `export-batch` `media-export` `emoji` `evidence` `evidence-review` |
 | **搜索与问答**：按意思找、按字面找、带引用的答案、RAG | `search` `chat` `ask` `search-index` |
 | **关系洞察**：谁在等我回话、关系冷热、欠账、线索、那年今日、共同群 | `awaiting` `bonds` `promises` `leads` `today` `network` `timeline` |
@@ -45,12 +45,12 @@ description: >
 **不用于**：代替用户发送消息（除非用户明确要求且用 `draft --pick N --send`）、
 访问他人账号数据、绕过设备权限。
 
-### 助手侧还有 39 个工具（CLI 没有对应命令）
+### 助手侧还有 40 个工具（CLI 没有对应命令）
 
 微信里的助手有一整套工具面，**CLI 命令里没有对应物**——要它们就用 `panel --ask`。
 完整清单见 `references/assistant-tools.md`；最常用的一组：
 
-`list_sessions` `get_messages` `look_at_image`（看图） `search_chats`（字面搜）
+`list_sessions` `get_messages` `look_at_image`（看图） `look_at_video`（看视频） `search_chats`（字面搜）
 `search_semantic`（按意思搜） `read_document`（本地 Word/Excel/PPT/PDF/HTML）
 `draft_reply`（**只起草，绝不发送**） `save_memory` `obsidian_search`
 
@@ -61,9 +61,7 @@ description: >
 
 把**外部 MCP server** 的工具并进工具面（进程外运行，**默认逐次确认**）：
 `plugin list` `plugin add <目录>` `plugin doctor` `plugin trust <id>` `plugin run <id>`。
-
-**插件起不来时，它的工具根本不会出现在工具表里**——表现为"工具不存在"而不是报错，
-先跑 `plugin doctor`。细节见 `references/commands.md`。
+**插件起不来时它的工具根本不会出现**（表现为"工具不存在"而不是报错），先跑 `plugin doctor`。
 
 ## 两条路：CLI 命令，还是问助手
 
@@ -71,7 +69,7 @@ description: >
 |---|---|---|
 | 查会话、导聊天记录、搜收藏、跑分析、读微信数据 | **CLI 命令** | 直接、可脚本化、只读、无推理成本 |
 | **读本地文档**、**联网搜资料**、要**综合答案** | **`panel --ask`** | 只有助手有 `read_document` / `web_search`，**CLI 没有对应命令**；CLI 的 `search`/`ask` 只出检索结果，助手会综合成答案 |
-| **看聊天里的照片**（图里是什么、截图写了啥） | **`panel --ask`** | 助手有 `look_at_image` 把图**交给模型看**；CLI 只能把图**导出来**，看不了内容 |
+| **看聊天里的照片 / 视频** | **`panel --ask`** | 助手有 `look_at_image` 把图**交给模型看**、`look_at_video` 把视频**交给视觉模型**换一段描述；CLI 只能**导出来** |
 
 **判断口诀**：要**数据**就用 CLI；要**答案**、要**读外部文件**、要**联网**，就问助手。
 
@@ -89,20 +87,23 @@ weflow-cli panel --ask "帮我看看这个 Excel 里的销售数据" --yes --jso
 - **失败时 `reply` 里是「❌ 大脑暂时离线: ...」**——那是助手侧的报错，
   不是你的问题，按 `references/troubleshooting.md` 的「助手不回话」一节查。
 
-### 看聊天里的照片（唯一能"看见"图的路）
+### 看聊天里的照片与视频（唯一能"看懂"它们的路）
 
-助手有 `look_at_image`，把图**交给模型看**。**CLI 没有对应命令**——
-`media` / `media-export` 只能把图**导出来**，看不了内容。
-在助手对话里直接问「他发的那张图里是什么」即可。
+助手有 `look_at_image`（把图**交给模型看**）与 `look_at_video`（把视频交给**视觉模型**，
+换一段文字描述回来）。**CLI 没有对应命令**——`media` / `media-export` 只能**导出来**。
+在助手对话里直接问「他发的那张图里是什么」「他发的那段视频在拍什么」即可。
 
-三条限制：`strict` 隐私模式下不可用（图片不出本机，此时只能导出来自己看）、
-一轮最多两张、MCP 客户端看不到（那条路只传文本）。详见 `references/assistant-tools.md`。
+**两者走不同的路**：图片由主模型直接看；视频不行——DeepSeek 的 API **不接受
+`video_url`**（实测 422），所以视频走两级：视觉模型描述 → 回灌给主模型。
+
+限制：`strict` 隐私模式下两者都不可用；一轮最多两张图、一段视频；
+`look_at_image` 在 MCP 客户端看不到（那条路只传文本），`look_at_video` 返回文本、MCP 上可用。
+**视频取不到是常态**——微信会定期清理旧视频。详见 `references/assistant-tools.md`。
 
 ### 本机技能包（`skill list`）
 
-weflow-cli 会扫描本机的 `SKILL.md` 技能包（默认在 `~/.claude/skills` 与
-`~/.weflow-cli/skills`），并把它们列进助手的每轮提示词——**模型靠这些描述判断
-该不该用某个技能**。
+weflow-cli 扫描本机的 `SKILL.md` 技能包（默认 `~/.claude/skills` 与 `~/.weflow-cli/skills`），
+列进助手的每轮提示词——**模型靠这些描述判断该不该用某个技能**。
 
 ```bash
 weflow-cli skill list                 # 列出（含压缩后的描述行）
@@ -111,11 +112,8 @@ weflow-cli skill show <id>            # 打印某个技能的 SKILL.md 正文
 weflow-cli skill check --json         # 体检：读不出的、描述缺失的、跨目录撞名的
 ```
 
-- `skill list` 的描述行是**压缩过的**（gist + 那句「何时该用」），不是原文——
-  要看完整描述用 `skill show <id>`。
+- 描述行是**压缩过的**（gist + 「何时该用」），看完整描述用 `skill show <id>`。
 - **描述里必须写清「什么时候该用它」**——那是模型唯一的判断依据。
-  写「Use when the user asks for X」比写「X 的详细说明」有用得多。
-- `skill check` 会报出**没有 description** 的技能——那种技能模型基本不会用。
 
 ## 第 0 步：先探测，再调用
 
@@ -139,7 +137,7 @@ bash scripts/preflight.sh
 weflow-cli <命令> [子命令] [参数] [选项]
 ```
 
-**一律加 `--json`**，除非用户明确要人读的排版输出。JSON 输出是稳定的机器契约。
+**一律加 `--json`**，除非用户明确要人读的排版输出。
 
 ### 参数传递
 
@@ -185,8 +183,8 @@ stdout 本身是干净的 JSON——**不要把 stderr 合并进去解析**，�
 | 命令 | 注意 |
 |---|---|
 | `messages` | `createTime` 是**秒级**（`new Date(createTime * 1000)`）；`isSend` 区分"我"和对方 |
-| `fav list` | **没有 `title` 字段**；字段是 `local_id`/`server_id`/`type`/`update_time`/`from_user`/`chat_name`，正文不在列表里 |
-| `bonds` | **分组结构不是数组**（`cooling[]`/`heating[]`/`onlyWechat[]`…）；另含 `readsLocalData`/`invokesAI`/`writesFiles` 三个布尔 |
+| `fav list` | **没有 `title` 字段**；正文不在列表里 |
+| `bonds` | **分组结构不是数组**（`cooling[]`/`heating[]`…） |
 | `capabilities` | `safety.mcpDefaultReadOnly` 是 `false`——**MCP 默认不是只读**；`agentVersion` 与 npm 包版本解耦 |
 
 各命令的完整 JSON 形状见 `references/commands.md`。

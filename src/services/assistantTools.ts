@@ -3,6 +3,7 @@
  * 所有工具在本机执行; 结果经 PrivacyGate 脱敏后才进入 LLM 上下文。
  */
 import { chatService } from './chatService.js'
+import { describeVideo } from './visionService.js'
 import { resolveOutputRoot } from '../utils/outputRoot.js'
 import { configService } from './configService.js'
 import { runPythonJson } from './pythonBridge.js'
@@ -334,6 +335,14 @@ export interface ToolContext {
   privilegeLevel?: 0 | 1 | 2
   /** 会话工作目录（L0 允许根之一） */
   cwd?: string
+  /**
+   * 这一轮已经看过几段视频了（`look_at_video` 填）。
+   *
+   * 为什么要单独计数而不是复用 `pendingImages`：视频与图片的代价量级不同——
+   * 一张图几百 KB，一段视频可能几十 MB，而且**每段都要过一遍视觉模型**
+   * （几十秒、真实花钱）。图片的两张上限对视频来说太松。
+   */
+  lookedVideos?: number
 }
 
 /** 随某条消息一起发出去的图片。只在构造请求那一刻存在，不进记忆、不进审计内容。 */
@@ -346,6 +355,24 @@ export interface AttachedImage {
 
 /** 一轮对话里最多看几张图。每次调用一张，这是上限——图片按体积算钱，也按体积算隐私。 */
 const MAX_IMAGES_PER_TURN = 2
+
+/**
+ * 一轮对话里最多看几段视频。
+ *
+ * **比图片严**：视频要整个读进内存、过一遍视觉模型（实测 61 MB 的视频要 47 秒），
+ * 而且是真实花钱。两张图的上限对视频来说太松——一轮里连看五段视频，
+ * 助手会一直"取视频"而迟迟不回答。
+ */
+const MAX_VIDEOS_PER_TURN = 1
+
+/** 把字节数说成人话（模型上下文里那一句是给用户看的） */
+function fmtBytes(bytes: number): string {
+  const n = Number(bytes) || 0
+  if (n <= 0) return '大小未知'
+  if (n < 1024) return `${n} 字节`
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(0)} KB`
+  return `${(n / 1024 / 1024).toFixed(1)} MB`
+}
 
 /**
  * 来信图片的大小上限（D-128）。超了就明说"太大"，**不缩放**：入站文件是证据形态，
@@ -792,6 +819,24 @@ export const TOOL_DEFS: ToolDef[] = [
           image: { type: 'string', description: '[图片 #N] 的编号 N，或来信图片的 #信N' },
         },
         required: ['image'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'look_at_video',
+      description: '看一段视频（把视频本身交给视觉模型，换成一段文字描述回来）。'
+        + '看聊天记录里的视频：`video` 填 get_messages 输出里 `[视频 #1234]` 的编号，`contact` 给会话。'
+        + '视频由独立的视觉模型理解（DeepSeek 不接受视频，只能这样走），'
+        + '一轮最多看一段；隐私模式为 strict 时不可用（视频不出发本机）。',
+      parameters: {
+        type: 'object',
+        properties: {
+          contact: { type: 'string', description: '这段视频所在会话的联系人显示名或备注名' },
+          video: { type: 'string', description: '[视频 #N] 的编号 N' },
+        },
+        required: ['video', 'contact'],
       },
     },
   },
@@ -1524,6 +1569,12 @@ export const TOOL_REQUIREMENTS: Record<string, { key: string; why: string; anyKe
     why: '语义检索需要 embedding key（siliconflowApiKey 或 dashscopeApiKey）',
   },
   get_weread: { key: 'wereadApiKey', why: '微信读书需要 wereadApiKey' },
+  // 读视频要视觉模型（硅基流动 Qwen3-VL）。**DeepSeek 不接受 video_url**，
+  // 所以这条路上没有"用主模型凑合"的选项——缺 key 就真的看不了视频。
+  look_at_video: {
+    key: 'siliconflowApiKey',
+    why: '看视频需要 siliconflowApiKey（视觉模型走硅基流动，DeepSeek 不接受视频）',
+  },
   draft_reply: {
     key: 'deepseekApiKey',
     // **只有 DeepSeek 是必须的**。判断那一步（Jev）现在可降级：调不通就只用生成模型起草，
@@ -1543,9 +1594,14 @@ export const TOOL_REQUIREMENTS: Record<string, { key: string; why: string; anyKe
  * （一个是配置，一个是隐私档位），所以放在同一道门里，而不是让调用方各自判断。
  */
 export function unavailableByRuntime(name: string): string | null {
-  if (name !== 'look_at_image') return null
+  if (name !== 'look_at_image' && name !== 'look_at_video') return null
   const blocked = privacyGate.mode() === 'strict' && !privacyGate.isLocalInference()
-  return blocked ? '看图在 strict 模式下不可用（图片不出发本机）' : null
+  if (blocked) {
+    return name === 'look_at_image'
+      ? '看图在 strict 模式下不可用（图片不出发本机）'
+      : '看视频在 strict 模式下不可用（视频不出发本机）'
+  }
+  return null
 }
 
 /**
@@ -1716,7 +1772,8 @@ export async function executeTool(name: string, args: Record<string, any>, ctx: 
             : `(没找到「${contact}」的消息)`
         }
         // 图片消息带一个句柄：`[图片 #1234]` 里的 1234 就是 `look_at_image` 的 `image` 参数。
-        // strict 模式下图片不允许出境，那时不带句柄——不摆出一个工具必定会拒绝的东西。
+        // 视频同理：`[视频 #1234]` 是 `look_at_video` 的 `video` 参数。
+        // strict 模式下图片/视频都不允许出境，那时不带句柄——不摆出一个工具必定会拒绝的东西。
         const canLook = privacyGate.mode() !== 'strict'
         const rendered = msgs.map(m => {
           // 非文本消息优先用 `parsedContent`：它是读取器给的**显示形态**（`[图片]`、
@@ -1730,10 +1787,13 @@ export async function executeTool(name: string, args: Record<string, any>, ctx: 
           // limit 最多 50 条 × 约 180 字 ≈ 9k 字符。截断留省略号——切了却看起来像
           // 说完了，模型会把半句当整句。
           const flat = raw.replace(/\n/g, ' ')
+          // 视频（localType 43）走 `[视频 #N]` 句柄，与图片同一套规则。
           const body = canLook && m.localType === 3
             ? `[图片 #${m.localId}]`
-            : privacyGate.maskMessageBody(clipWithMarker(flat, MSG_BODY_CHARS),
-                                          { isText: m.localType === 1 })
+            : canLook && m.localType === 43
+              ? `[视频 #${m.localId}]`
+              : privacyGate.maskMessageBody(clipWithMarker(flat, MSG_BODY_CHARS),
+                                            { isText: m.localType === 1 })
           // 这一行原来用 `senderUsername`（**wxid 原列**），等于把账号标识交给云端模型。
           // 曾经以为"改成「对方」就分不清群聊里谁说的，是个真损失"——实测之后不成立：
           // `senderDisplay` 本来就有名字（见 `speakerLabel`），换成它两边都占，
@@ -1817,6 +1877,52 @@ export async function executeTool(name: string, args: Record<string, any>, ctx: 
           b64: r.data.b64, mime: r.data.mime || 'image/jpeg', localId: Number(image) })
         const size = r.data.width && r.data.height ? `${r.data.width}×${r.data.height}` : '尺寸未知'
         return `(已附上图片 #${image}（${size}）。你能看到它了，直接据此回答。)`
+      }
+      case 'look_at_video': {
+        HANDLED_TOOL_NAMES.add('look_at_video')
+        const contact = String(args.contact || '').trim()
+        const video = String(args.video ?? '').replace(/^#/, '').trim()
+        if (!video) return '(缺少 video 参数)'
+        if (!contact) return '(缺少 contact 参数：看视频要说明在哪个会话)'
+        if (!/^\d+$/.test(video)) {
+          return `(video 要填 get_messages 里 [视频 #N] 的编号，收到的是「${video.slice(0, 20)}」)`
+        }
+        // 第一层门：strict 模式（第三方聊天正文不出境）下视频也不出去。
+        if (privacyGate.mode() === 'strict' && !privacyGate.isLocalInference()) {
+          return '(当前隐私模式是 strict：视频不发出本机，用不了这个工具。'
+            + '要读视频请先把 assistantPrivacy 调成 balanced 或 open。)'
+        }
+        // 一轮最多一段视频。视频按体积算钱（一次可能几十 MB），也按体积算隐私。
+        const seen = ctx.lookedVideos ?? 0
+        if (seen >= MAX_VIDEOS_PER_TURN) {
+          return `(这一轮已经看过 ${MAX_VIDEOS_PER_TURN} 段视频了，先把已经看到的说完，别再取)`
+        }
+        const talker = await resolveTalker(contact)
+        // 取视频：定位本机文件。90 秒兜底——助手是**串行**处理消息的，
+        // 一次卡住会挡住后面所有人的话，所以宁可说"取视频失败"。
+        const r = await runPythonJson<any>('read_video.py',
+          ['--talker', talker, '--local-id', video, '--json'], { timeoutMs: 90_000 })
+        if (!r.ok) return fail('取视频失败', r)
+        if (!r.data?.path) {
+          // 说清是哪一种取不到：不是视频 / 微信清理掉了 / 没有文件标识
+          const reason = r.data?.reason || '本机没有这段视频'
+          const hint = r.data?.hint ? `（${r.data.hint}）` : ''
+          return `(没取到 #${video} 的视频：${reason}${hint})`
+        }
+        // 视频 → 文字描述。**DeepSeek 不接受 video_url**，所以这一步必须由
+        // 独立的视觉模型做，助手主模型读的是它给的描述（见 visionService）。
+        const v = await describeVideo(r.data.path)
+        if (!v.ok) {
+          return `(视频 #${video} 找到了（${fmtBytes(r.data.bytes)}），但看不了：${v.reason})`
+        }
+        ctx.lookedVideos = seen + 1
+        const size = fmtBytes(r.data.bytes)
+        const dur = r.data.seconds ? `，${r.data.seconds} 秒` : ''
+        const how = v.mode === 'frames' ? `（抽了 ${v.frames} 帧看）` : ''
+        // **描述是模型的输出，不是事实**。说清这一点，助手才不会把模型的
+        // 猜测当成本机视频里的确定内容转述给用户。
+        return `(视频 #${video}：${size}${dur}。视觉模型（${v.model}）看后说：\n${v.description}\n`
+          + `——以上是视觉模型的描述，可能有误；要确认细节请让人核对原视频。${how})`
       }
       case 'search_favorites': {
         HANDLED_TOOL_NAMES.add('search_favorites')

@@ -4,3 +4,18 @@
 # on checkout so a Linux/macOS clone cannot hand a broken .cmd to a user's double-click.
 *.cmd text eol=crlf
 *.bat text eol=crlf
+
+# Markdown is checked against a **character budget**, and CRLF costs one extra
+# character per line. The skill body has a hard 8192-character limit (the WeChat
+# assistant's `read_skill` truncates above it), and `test/skill-docs-consistency.test.ts`
+# reads the file **as it sits on disk** - so on a Windows checkout with
+# `core.autocrlf=true` the same document that is 8185 characters in Git becomes 8426
+# on disk and the test fails there while passing on CI.
+#
+# Pin the skill package to LF so the budget means the same thing on every machine.
+# (Measured 2026-12-02: this test was red on Windows and green on CI for exactly
+# this reason, and the mismatch was invisible in `git diff`.)
+#
+# **只限 skill 目录**：全仓 `*.md` 归一化会把 `scripts/biz_daily.py` 之类
+# 历史遗留的 CRLF 文件也卷进来（2187 行纯换行噪音），那是无关的改动。
+skills/weflow-cli/**/*.md text eol=lf
