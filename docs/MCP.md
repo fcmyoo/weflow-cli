@@ -135,7 +135,7 @@ client-local config that is not in version control.
 | `wechat.obsidian_search` | Full-text search inside the user's **Obsidian** vault. Unlike `search_knowledge`, this goes through Obsidian's own index, so notes the user wrote by hand are searchable too. | Obsidian **running** |
 | `wechat.obsidian_read` | Read one note from the Obsidian vault (full body). | Obsidian **running** |
 | `wechat.obsidian_graph` | Vault relations: a note's outgoing/backlinks, or every unresolved `[[link]]` in the vault. | Obsidian **running** |
-| `wechat.look_at_video` | Describe a chat video: hand the local file to a vision model and return its text description. | Decrypted WeChat database, `siliconflowApiKey` config, network |
+| `wechat.look_at_video` | Describe a chat video: hand the local file to a vision model and return its text description. By default it answers "what is this video about" (event first, not an inventory of objects); pass `focus` to ask about one specific thing (a plate number, a sign). Small text is **not** reliable even then - four calls on one video returned four different plate numbers. | Decrypted WeChat database, `siliconflowApiKey` config, network |
 
 This table lists the tools shipped today; `weflow-cli mcp-config` prints the authoritative list for the
 installed version. **`wechat.look_at_image` is deliberately not on it**: that tool works by handing the image to

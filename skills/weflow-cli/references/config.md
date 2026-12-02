@@ -54,7 +54,7 @@ weflow-cli config clear --yes              # 清空全部（破坏性）
 | `dashscopeApiKey` | `''` | 🔒 是 | 阿里云百炼（DashScope）API Key —— 语义检索 / RAG 的 embedding 用它（可回退到这家） |
 | `siliconflowApiKey` | `''` | 🔒 是 | 硅基流动（SiliconFlow）API Key —— 语义检索的 embedding 默认用它（免费 BAAI/bge-m3） |
 | `visionVideoModel` | `'Qwen/Qwen3-VL-30B-A3B-Instruct'` | — | 视频理解用的视觉模型（走硅基流动）。**与助手主模型分开**： DeepSeek 的 API **不接受 `video_url`**（实测 422：`unknown variant video_url`）， 而助手主模型默认就是 DeepSeek——所以"读视频"这件事只能由另一台模型做： 视频先交给 Qwen3-VL 描述，**描述文本**再回灌给主模型。 默认值 Qwen3-VL-30B-A3B-Instruct：实测只有它真正做多帧时序理解 （8B 只取中间帧、32B 不支持 video_url、Omni 漏字漏位还幻觉）。 |
-| `visionVideoPrompt` | `''` | — | 视频理解的视觉提问模板。留空用内置默认。 之所以做成配置：不同场景要问的东西不一样（"这是拍的什么" vs "把画面里的字抄出来"）。 |
+| `visionVideoPrompt` | `''` | — | 视频理解的视觉提问模板。留空用内置默认（**事件优先**：先一句话说清这条在讲什么事， 细节最多三句，不罗列物品；没有文字就不提文字）。 之所以做成配置：不同场景要问的东西不一样。但**不要退回成"把画面里的字抄出来"**—— 实测那句话会逼模型在没有文字的画面上硬解字符，同一段视频四次给出四个不同答案 （见 D-226）。只问某一样东西请用 `look_at_video` 的 `focus` 参数，别改这个模板。 |
 | `minimaxApiKey` | `''` | 🔒 是 | MiniMax 开放平台 API Key —— 语音转写（asr-1.0）用它；与 DashScope 二存一即可 |
 | `judgeProvider` | `'native'` | — | 决策模型走哪条通路：native（默认，api.typesafe.ai）/ openrouter / chat / local（本机决策模型） |
 | `openrouterApiKey` | `''` | 🔒 是 | OpenRouter API Key —— judgeProvider=openrouter 时用它（D-120） |

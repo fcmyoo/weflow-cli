@@ -829,12 +829,19 @@ export const TOOL_DEFS: ToolDef[] = [
       description: '看一段视频（把视频本身交给视觉模型，换成一段文字描述回来）。'
         + '看聊天记录里的视频：`video` 填 get_messages 输出里 `[视频 #1234]` 的编号，`contact` 给会话。'
         + '视频由独立的视觉模型理解（DeepSeek 不接受视频，只能这样走），'
-        + '一轮最多看一段；隐私模式为 strict 时不可用（视频不出发本机）。',
+        + '一轮最多看一段；隐私模式为 strict 时不可用（视频不出发本机）。'
+        + '默认返回**这段视频在讲什么事**的概述；如果用户只问画面里某一个具体东西'
+        + '（车牌号、招牌上的字、桌上几道菜），填 `focus` 只问那一样，比概述准得多。',
       parameters: {
         type: 'object',
         properties: {
           contact: { type: 'string', description: '这段视频所在会话的联系人显示名或备注名' },
           video: { type: 'string', description: '[视频 #N] 的编号 N' },
+          focus: {
+            type: 'string',
+            description: '（可选）只关心画面里的某一样东西时填，如「车牌号」「招牌上写的字」。'
+              + '填了就只答这一样，不再给整体概述。留空则返回整段视频在讲什么。',
+          },
         },
         required: ['video', 'contact'],
       },
@@ -1911,7 +1918,9 @@ export async function executeTool(name: string, args: Record<string, any>, ctx: 
         }
         // 视频 → 文字描述。**DeepSeek 不接受 video_url**，所以这一步必须由
         // 独立的视觉模型做，助手主模型读的是它给的描述（见 visionService）。
-        const v = await describeVideo(r.data.path)
+        // `focus` 是"只问某一样东西"（车牌、招牌字）——不填就是整体概述。
+        const focus = String(args.focus ?? '').trim()
+        const v = await describeVideo(r.data.path, focus ? { focus } : {})
         if (!v.ok) {
           return `(视频 #${video} 找到了（${fmtBytes(r.data.bytes)}），但看不了：${v.reason})`
         }
@@ -1919,9 +1928,11 @@ export async function executeTool(name: string, args: Record<string, any>, ctx: 
         const size = fmtBytes(r.data.bytes)
         const dur = r.data.seconds ? `，${r.data.seconds} 秒` : ''
         const how = v.mode === 'frames' ? `（抽了 ${v.frames} 帧看）` : ''
+        // 定向问的时候说清"它只看了这一样"，否则助手会把一句窄答案当成整体概述转述
+        const what = focus ? `只看了「${focus}」，说` : '看后说'
         // **描述是模型的输出，不是事实**。说清这一点，助手才不会把模型的
         // 猜测当成本机视频里的确定内容转述给用户。
-        return `(视频 #${video}：${size}${dur}。视觉模型（${v.model}）看后说：\n${v.description}\n`
+        return `(视频 #${video}：${size}${dur}。视觉模型（${v.model}）${what}：\n${v.description}\n`
           + `——以上是视觉模型的描述，可能有误；要确认细节请让人核对原视频。${how})`
       }
       case 'search_favorites': {
