@@ -23,6 +23,15 @@ import { fileURLToPath } from 'url'
 const HERE = dirname(fileURLToPath(import.meta.url))
 const ROOT = resolve(HERE, '..', '..', '..')
 
+/**
+ * 助手工具数——**从源码数，不写死**。
+ * 写死的"40 个"在加过工具后就成了假话，而读者没理由怀疑一个具体数字。
+ */
+const { TOOL_DEFS } = await import(
+  new URL('../../../src/services/assistantTools.js', import.meta.url).href
+)
+const TOOL_COUNT = (TOOL_DEFS as any[]).length
+
 const caps = JSON.parse(
   execFileSync('node', [join(ROOT, 'cli.cjs'), 'capabilities', '--json'], {
     encoding: 'utf8', maxBuffer: 4 * 1024 * 1024, cwd: ROOT,
@@ -227,7 +236,7 @@ out += `\n\n> 换微信版本后**先跑 \`weflow-cli check\`**——这一段�
 |---|---|
 | \`scripts/gen-capabilities-index.ts\` | 生成本文件的脚本 |
 | \`references/commands.md\` | 命令与选项全表 |
-| \`references/assistant-tools.md\` | 助手侧 40 个工具（同样由脚本生成） |
+| \`references/assistant-tools.md\` | 助手侧 ${TOOL_COUNT} 个工具（同样由脚本生成） |
 | \`references/config.md\` | 配置键全表 |
 `
 

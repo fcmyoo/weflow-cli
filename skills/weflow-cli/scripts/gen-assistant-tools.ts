@@ -1,7 +1,8 @@
 /**
  * 生成 `references/assistant-tools.md`——助手侧工具清单。
  *
- * 为什么需要它：助手有 40 个工具，**CLI 命令里一个对应物都没有**。
+ * 为什么需要它：助手有几十个工具（数量从源码数，**别写死**），
+ * **CLI 命令里一个对应物都没有**。
  * skill 里若不写全，agent 根本不知道这些能力存在——
  * 而这份清单会随版本变（工具增删、MCP 排除项调整），手写必然漂。
  *
@@ -104,7 +105,9 @@ lines.push('> 本文件由 ' + B + 'src/services/assistantTools.ts' + B + ' 的 
 lines.push('> 工具面**随本机配置变化**（没配 embedding key 就没有语义检索，没装 ' + B + 'read_document' + B + '')
 lines.push('> 的依赖就读不了 Word/Excel）。**查当前实际可用：' + B + 'weflow-cli capabilities --json' + B + '**')
 lines.push('')
-lines.push('MCP 暴露的工具名是 ' + B + 'mcp__weflow-cli__<工具名>' + B + '。')
+lines.push('MCP 侧工具名带 ' + B + 'wechat.' + B + ' 前缀，host 里叫 ' + B
+  + 'mcp__weflow__wechat.<工具名>' + B + '（服务器名 ' + B + 'weflow' + B + '，见 ' + B
+  + 'references/mcp-bridge.md' + B + '）。')
 lines.push('')
 
 for (const [c, list] of groups) {

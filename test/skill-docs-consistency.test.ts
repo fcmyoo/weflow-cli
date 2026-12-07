@@ -61,6 +61,7 @@ const FILES = [
   join(SKILL, 'references', 'assistant-tools.md'),
   join(SKILL, 'references', 'capabilities.md'),
   join(SKILL, 'references', 'config.md'),
+  join(SKILL, 'references', 'mcp-bridge.md'),
 ].filter(p => {
   try { readFileSync(p, 'utf8'); return true } catch { return false }
 })
@@ -74,6 +75,9 @@ const IGNORE = new Set([
   'ts', 'js', 'py', 'sh', 'yaml', 'yml', 'toml', 'csv', 'xml', 'sql', 'db', 'api', 'url',
   'version', 'schema', 'compat', 'capability', 'capabilities', 'workflow', 'workflows',
   'safety', 'primitive', 'primitives', 'agentversion', 'compatibility',
+  // `mcp-bridge.md` 表格首列是工作流字段名与 capabilities 的 section 值，不是命令名
+  'preview', 'execute', 'confirmationRequired', 'machineExecutionAllowed',
+  'interactiveRequired', 'agent', 'section',
 ])
 
 function help(args: string[]): string {
@@ -247,7 +251,9 @@ test('skill 里提到的关键选项真实存在', () => {
 test('skill 的「何时使用」表覆盖了全部顶层命令', () => {
   // 表里没有的命令，agent 根本不会想到去用——这是「入口索引」的完整性
   const skill = readFileSync(join(SKILL, 'SKILL.md'), 'utf8')
-  const section = skill.split('## 何时使用')[1]?.split('## 两条路')[0] ?? ''
+  // 切到**下一个同级标题**为止，不写死标题名——标题一改名，早先的
+  // `split('## 两条路')` 就失效，整篇文档都算进「何时使用」，检查形同虚设。
+  const section = skill.split('## 何时使用')[1]?.split(/\n## /)[0] ?? ''
   const mentioned = new Set<string>()
   for (const m of section.matchAll(/`([a-z][a-z0-9-]*)/g)) mentioned.add(m[1])
 

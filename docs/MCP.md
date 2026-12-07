@@ -61,6 +61,27 @@ For development from a source checkout, add `--source` to get the old `tsx`-base
 weflow-cli mcp-config --source
 ```
 
+**Working against a local checkout without `tsx`.** `--source` needs `tsx` and a source tree, but the
+repo also ships a compiled entry point that needs neither:
+
+```json
+{
+  "mcpServers": {
+    "weflow": {
+      "type": "stdio",
+      "command": "node",
+      "args": ["<checkout>/mcp-entry.mjs"],
+      "cwd": "<checkout>"
+    }
+  }
+}
+```
+
+Run `npm run build` in the checkout first — `mcp-entry.mjs` loads `dist/`, not the TypeScript sources.
+**This is the entry to use when you want the server to reflect your local changes**: the default
+`npx -y weflow-mcp` resolves to the **published npm package**, so a checkout with newer commits still
+serves the released behaviour.
+
 The server reads its data from the same root as the CLI (`resolveOutputRoot()`: `WEFLOW_OUTPUT_DIR`,
 else the package's `output/` when writable, else `~/.weflow-cli/output`). On a global Linux install
 the package directory is root-owned, so both CLI writes and MCP reads resolve to the home fallback —
@@ -116,6 +137,7 @@ client-local config that is not in version control.
 
 | Tool | Purpose | Local data required |
 | --- | --- | --- |
+| `wechat.capabilities` | The same contract `weflow-cli capabilities --json` returns: the 31 end-to-end workflows (each with `preview` / `execute` / `confirmationRequired` / `machineExecutionAllowed`), the primitives deliberately kept off this surface, and the safety fields. **Call it before acting** - an MCP client has no shell, so without it nothing here says which workflow a machine must not run. Defaults to the agent sections; pass `section: "all"` for everything. | None |
 | `wechat.search_articles` | Search captured official-account articles. | `output/biz-daily/` |
 | `wechat.get_daily` | Read a daily article collection. | `output/biz-daily/` |
 | `wechat.get_review` | Read an AI learning review. | `output/reviews/Daily/` |
@@ -164,6 +186,33 @@ nowhere while the reply still said "you can see it now". A tool that cannot do i
 offered on it (the same rule `unavailableToolReason` applies elsewhere). **`wechat.look_at_video` is on it, unlike its image counterpart**, because it returns *text*: the video is described by a separate vision model and the description comes back as the tool's result, so nothing depends on a side channel the MCP transport cannot carry.
  The chat-data tools share service code with the optional `weflow-cli assistant` WeChat bot, but access is still controlled by the MCP client's permissions and local configuration. The bot and MCP transport are not interchangeable message channels.
 
+## Instructions and the contract tool (`wechat.capabilities`)
+
+The server answers `initialize` with an `instructions` string, and that string is the boundary a client gets
+**before** it decides to call anything. It exists because the tools alone are not a contract: a tool table says
+what can be done, never what must not be done. The text names the three workflows a machine may not execute
+(`init`, database-passphrase capture, foreground message send/receive - the user has to run those in a terminal),
+the four tools that only return a preview until the call passes `confirm: true`, the one tool that writes to disk
+and where it writes, and the tools that are absent on purpose (sending a message, changing todos, changing
+configuration, writing assistant memory).
+
+`wechat.capabilities` is the same facts again, on demand and in full. Both read `src/services/capabilities.ts`,
+which `weflow-cli capabilities --json` also reads - one source, three callers, so a boundary that changes cannot
+change in only one place. `test/mcp-skill-bridge.test.ts` pins that down: it compares the MCP output with the CLI
+output, and fails if the three machine-forbidden workflows or the four confirm-gated tools disappear.
+
+Tool failures return **actionable text**, not one generic sentence. "contact matched more than one conversation,
+pass the conversation id" is what the caller can act on, so it is preserved; absolute paths and long hex keys are
+scrubbed, the body is capped at 300 characters, and the message ends with a pointer to `wechat.capabilities`
+when the likely cause is a missing initialisation. A single opaque "tool failed, check your input" made a calling
+model retry the same arguments forever.
+
+A client that also installs the `weflow-cli` skill gets the third layer: the command surface (75 commands with
+read/write/network markers), the end-to-end recipes and the troubleshooting. The split is deliberate - **MCP is
+the hands, the skill is the brain** - and [skills/weflow-cli/references/mcp-bridge.md](../skills/weflow-cli/references/mcp-bridge.md)
+documents how the two are meant to take turns, including the real host-side tool name
+(`mcp__weflow__wechat.<tool>`, server name `weflow`).
+
 ## Plugin tools (`plugin.*`)
 
 Tools whose name starts with `plugin.` are **not shipped by this project**. They come from third-party MCP servers
@@ -210,3 +259,5 @@ is still an ordinary process running as you — review the code before trusting 
 | HTTP client cannot connect from another machine | Working as intended: the bind is loopback. Tunnel to it (`ssh -L 8790:127.0.0.1:8790 <host>`) rather than opening the port. |
 | No articles found | Generate a daily collection first, then confirm `output/biz-daily/` exists under `cwd`. |
 | Client cannot find `npx` | Configure an absolute Node.js command path or install Node.js 22.13+. |
+| Client reports the tool does not exist | The host prefixes tool names with the **server name** from `mcpServers`, so `wechat.list_sessions` becomes `mcp__<server-name>__wechat.list_sessions`. `weflow-cli mcp-config` writes the server as **`weflow`** - not `weflow-cli`. A wrong prefix fails silently as "unknown tool". |
+| An unknown tool returns only a name | Older builds answered `未知工具: <name>`. The server now returns the **closest matching names**, where to find the full list (`tools/list`), and which actions are deliberately absent (sending messages, mutating todos, changing configuration, writing assistant memory) - a caller that cannot find the tool it wants needs to know it must not be there. |

@@ -7431,3 +7431,94 @@ ad-hoc 重签；只在 4.2.1 + Ventura(x86_64) 验证过。
 **决定**：抽 `src/utils/keyMapMerge.ts::mergeKeyMap(rawOld, next)`：旧条目保留、同一 salt 新值优先、
 旧值不是合法 JSON 时退回只用新值（一条坏 JSON 不能把功能堵死）、新值为空时不动旧值。
 三处写入（`applyScannedKeys`、`dbkey --scan-macos --save`、`dbkey --scan --json --save`）统一走它。
+## D-503 MCP 拿到自己的行为契约（`wechat.capabilities` + `initialize.instructions`）（2026-12-07）
+
+**背景**：MCP 工具表只有 **41 个原子操作**，它说"能做什么"，从不说"不能做什么"。
+CLI 用户能敲 `weflow-cli capabilities --json` 拿到 31 条端到端工作流
+（每条写着 preview / execute / 要不要用户确认 / **能不能由机器代做**），
+skill 也教模型这么做——但 **MCP 客户端的模型没有 CLI，也没有装 skill**。
+于是三条禁令（`init`、数据库口令捕获、前台收发消息）在 MCP 这条路上**完全不可见**：
+模型可以调 `init`、可以调 `export_chat`、可以调四个出境工具而不知道它们要 `confirm: true`。
+
+工具表本身也表达不出这个边界：`machineExecutionAllowed: false` 不是某个工具的属性，
+而是**某个工作流**的属性，而工作流不在工具表里。
+
+**决定**：三件事一起做，让契约在这条路上也能拿到。
+
+1. **能力清单抽成单一事实源** `src/services/capabilities.ts`。原先那 400 行只写在
+   `bin/weflow-cli.ts` 里，CLI 与 MCP 各报一半、改一边另一边不红。现在
+   `buildCapabilities()` 一个函数同时喂 CLI、`wechat.capabilities` 与 `initialize.instructions`。
+   重构本身**逐字节零差异**——把 agent 版本号排除后，新旧两份 `capabilities --json`
+   完全相等；唯一的变化是本轮有意 bump 的 `agentVersion`。这是"纯重构"的唯一硬证据。
+2. **新增 `wechat.capabilities` 工具**：返回 `workflows`（31 条）/ `primitives` / `safety` /
+   `schema` / `version` / `agentVersion`，默认只给 agent 相关段，`section: "all"` 给全部七段。
+   默认不给 `read.cursorReadiness` 那些判据——那是给**程序**读的，模型要的是"顺序与禁令"。
+3. **`initialize` 带 `instructions`**（796 字）：给**没装 skill 的 MCP 客户端**一份自足的开场边界。
+   它点名三条不可代做、四条要 `confirm: true`、一个写盘工具的写盘范围，
+   以及"发消息 / 改待办 / 改配置 / 写记忆故意不在工具表里"。
+
+**代价**：MCP 工具表多一个工具（40 → 41），多一次调用开销。换来的是 MCP 客户端
+第一次能知道**什么不该做**——这份契约本来就有，只是这条路拿不到。
+
+**为什么不只是"写文档"**：文档只在 agent **装了 skill** 时才生效，而 MCP 的典型用法
+恰恰是"别的 agent 接本机微信数据"，那个 agent 未必装 skill。契约必须在**协议层**给。
+
+## D-504 MCP 工具失败要给出可操作的信息，而不是一句套话（2026-12-07）
+
+**背景**：MCP 侧的 catch 把所有异常压成同一句：
+
+```
+工具执行失败，请检查输入、本地配置或运行状态
+```
+
+这句话**对调用方没有任何可操作性**。模型拿到它只会用同样的参数再试一遍，
+再失败，再拿同一句话——死循环。而实际错误里恰恰有可直接照做的信息：
+「contact 匹配到多个会话，请使用会话 ID」——这句话后面带着正解。
+
+**决定**：`mcp-server/errors.ts::describeToolError()` 分三档处理。
+
+- **保留**：调用方自己能改的信息（"匹配到多个会话"、"limit 必须是 1-1000 的整数"）。
+- **清洗**：绝对路径（Windows 与 POSIX）、32 位以上的十六进制（数据库密钥、md5）——
+  这些既没帮助又不该从 MCP 出去。
+- **截断**：正文 300 字上限，再追加"先调 `wechat.capabilities` 确认已初始化"的指引。
+
+**教训**：**"把错误藏起来"看起来是安全，实际是制造噪声**。错误文本要留在
+"能让调用方改变行为"的那一层，既不多也不少——这跟"别泄漏绝对路径"不矛盾：
+后者要挡的是**不该出的信息**，前者要留的是**该出的信息**。
+
+## D-505 实机闭环验证抓出的两个缺口：未知工具要给候选，文档要双向对齐（2026-12-07）
+
+**背景**：D-503/D-504 补的是"契约在不在"。但**契约在不在**与**接上以后跑不跑得通**
+是两件事——只有真起一个 host、按 host 的方式配一次、逐环走一遍，才会暴露
+"设计正确但接线漏了"的那类缺口。本次在本地做了一次完整闭环验证（起 stdio server、
+跑真实 JSON-RPC、读本机真实数据），**抓出两个缺口**，都不是靠读代码能发现的。
+
+**缺口一：未知工具只回名字。** `wechat.nope` 走到 `executeTool` 的 default 分支，
+回的是 `(未知工具: nope)`——**只说"你错了"，不说"该怎么办"**。这正是 D-504 要治的病
+在另一处的复发：调用方不知道是名字拼错、是版本旧，还是**这个动作被故意排除**
+（"发消息"工具本来就不在表里），于是拿同一个名字反复试。
+改为在分发前校验名字，回三样东西：**最接近的候选**（编辑距离）、**去哪看全表**
+（`tools/list`）、以及**哪些动作是被故意排除的**。
+
+**缺口二：MCP 手写工具在 skill 文档里完全没有。** `wechat.search_articles` /
+`get_daily` / `get_concept` 是 MCP **手写**的工具，不在 `TOOL_DEFS` 里；而
+`references/assistant-tools.md` 是**从 `TOOL_DEFS` 生成的**——所以它们从来不会出现在
+那份文档里。只装 skill 的 agent 因此**永远不知道这三个工具存在**。
+补进 `references/mcp-bridge.md`。
+
+**关键教训：完整性检查必须反向查。**
+
+- 正向（"文档里提到的名字都存在吗"）只查**写多了**的——一整套能力全没写，在这条检查下
+  完全合法。**反向**（"源码有的，文档里也得有"）才查得到漏写。
+- 这正是本仓"四把尺子"那条纪律的又一次印证：2026-12-01 说"全是同一把尺子量的"，
+  这次换个尺子（真起 server + 双向对齐）立刻显形。
+
+**另一条：断言要钉事实，不要钉实现位置或关键词。** 探针最初写成
+"工具表里不能出现 `/send|todo|memory/`"，结果 `get_todos`（读待办）与
+`search_memory`（读记忆）被误判成"写工具"。正确写法是**按具体动作列名单**
+（`send_message` / `set_todo_status` / `save_memory` / `config_set` …），
+而不是拿关键词扫——关键词扫会把读工具误伤成写工具。
+
+**沉淀**：新增 `test/mcp-closed-loop.test.ts`（8 条），从 host 视角走完整闭环，
+其中"双向对齐"一条带**负对照**：人为删掉一个工具名，测试必须红并**指名**漏了哪个
+（实测报出 `wechat.get_daily, wechat.search_favorites`）。

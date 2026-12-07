@@ -49,7 +49,7 @@ Node 原生层 src/core/                    Python 工作流 scripts/
 | `src/panel/` | 本机面板的入口：回环 HTTP 服务（`127.0.0.1:8766`，每进程一个随机 token，写 `~/.weflow-cli/assistant_endpoint.json`）、Electron/Edge 启动决策、CLI 侧客户端。 |
 | `scripts/` | 111 个 Python 工作流（约 2.8 万行）：NT 数据读取与解密、知识卡（文章 / 聊天 / 收藏 / 自写笔记）、概念页编译与体检、日报与报告、搜索与 RAG、图谱页面、判断层与评测。 |
 | `mcp-server/` | 用**两种传输**暴露受控工具：stdio（默认）与 Streamable HTTP（`--http`，回环 `127.0.0.1:8790`，强制 Bearer token，含 DNS-rebinding 防护）。两种传输的工具表相同。 |
-| `test/` | Node 和 Python 回归测试（299 个文件：166 TS / 133 Python），优先使用合成数据。 |
+| `test/` | Node 和 Python 回归测试（301 个文件：168 TS / 133 Python），优先使用合成数据。 |
 | `resources/` | 随包发布的只读资源：Electron 面板应用与吉祥物素材、`wcdb` / `wx_key` 原生 DLL、`js/graph3d`（2D/3D 图谱页面用的库，版本与许可记在同目录 `NOTICE.txt`）。 |
 
 ## 主要数据流
@@ -121,7 +121,7 @@ MCP（stdio 或回环 HTTP） / 本机面板 / 官方 Bot 通道
   -> 脱敏后的回复或工具结果
 ```
 
-MCP 客户端本身是可信调用方，配置前必须审查其权限和工作目录。**MCP 的工具面由助手的工具表派生**（少掉 `save_memory`、`look_at_image`、`set_todo_status` 三个），所以它**不是纯只读**：写入类调用要显式 `confirm`，读取类里有几个会出网（抓正文、公开文章搜索、语义检索、起草）。**发送消息、发布文章、改配置这三件事在两侧都没有工具**——`weflow-cli capabilities --json` 的 `safety.mcpDefaultReadOnly` 是这条边界的机器可读版本。助手默认拒绝所有来信；`send` 仅用于已建立的官方 Bot 通道会话，不等于操控个人微信账号，也不能向普通个人联系人或群聊发消息。
+MCP 客户端本身是可信调用方，配置前必须审查其权限和工作目录。**MCP 的工具面由助手的工具表派生**（少掉 `save_memory`、`look_at_image`、`set_todo_status` 三个），加上 5 个手写工具，所以它**不是纯只读**：写入类调用要显式 `confirm`，读取类里有几个会出网（抓正文、公开文章搜索、语义检索、起草）。**MCP 这条路自己带契约**：`wechat.capabilities` 工具给出与 `capabilities --json` 同一份行为契约（31 条工作流、各自的 `machineExecutionAllowed`、出境工具清单），`initialize` 的 `instructions` 在会话开场就写明「机器不能代做的三件事」——因为 MCP 客户端**不一定装了本仓的 skill**，只靠文档那条边界就够不着。**发送消息、发布文章、改配置这三件事在两侧都没有工具**——`weflow-cli capabilities --json` 的 `safety.mcpDefaultReadOnly` 是这条边界的机器可读版本。助手默认拒绝所有来信；`send` 仅用于已建立的官方 Bot 通道会话，不等于操控个人微信账号，也不能向普通个人联系人或群聊发消息。
 
 ### 插件与外部工具
 

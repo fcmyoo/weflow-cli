@@ -16,7 +16,7 @@
 | 段 | 回答什么 | 条目数 |
 |---|---|---|
 | `schema` | 输出格式的版本标识（`weflow-capabilities/v*`） | `weflow-capabilities/v1` |
-| `version` | CLI 版本 | `1.23.0` |
+| `version` | CLI 版本 | `1.28.0` |
 | `agentVersion` | **Agent 自身**版本（与 CLI 版本解耦，迭代节奏不同） | 3 |
 | `compatibility` | 已验证可用的微信版本——不是它支持的，是**实测过**的 | 1 |
 | `read` | **只读数据能力**：`read.<能力>.cli` 是命令路径，`.mcp` 是对应 MCP 工具名 | 25 |
@@ -134,5 +134,5 @@ weflow-cli capabilities --json | jq .workflows     # 只看工作流
 |---|---|
 | `scripts/gen-capabilities-index.ts` | 生成本文件的脚本 |
 | `references/commands.md` | 命令与选项全表 |
-| `references/assistant-tools.md` | 助手侧 40 个工具（同样由脚本生成） |
+| `references/assistant-tools.md` | 助手侧 44 个工具（同样由脚本生成） |
 | `references/config.md` | 配置键全表 |

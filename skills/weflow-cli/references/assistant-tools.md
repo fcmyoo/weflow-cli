@@ -5,7 +5,7 @@
 > 工具面**随本机配置变化**（没配 embedding key 就没有语义检索，没装 `read_document`
 > 的依赖就读不了 Word/Excel）。**查当前实际可用：`weflow-cli capabilities --json`**
 
-MCP 暴露的工具名是 `mcp__weflow-cli__<工具名>`。
+MCP 侧工具名带 `wechat.` 前缀，host 里叫 `mcp__weflow__wechat.<工具名>`（服务器名 `weflow`，见 `references/mcp-bridge.md`）。
 
 ## 查数据
 

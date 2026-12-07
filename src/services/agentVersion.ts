@@ -14,9 +14,10 @@
  * 单一真相源：`capabilities --json` 从这里读，用户与脚本都能查询当前安装的版本。
  */
 export const AGENT_VERSION = {
-  version: '1.4.0',
+  version: '1.5.0',
   released: '2026-12-07',
-  note: '合并上游 v1.23→v1.28 的 65 个提交（含 search_chats 缺索引自建、结构化错误优先、'
-    + '命令域拆分等），同时保留 fork 本地定制：视频描述改为拍摄者视角、语音转写引擎链、'
-    + 'Obsidian 知识库、导出转写、联系人修复、三层记忆字段与助手工具等。',
+  note: 'MCP 与 skill 协作补全：能力清单抽成单一事实源 src/services/capabilities.ts'
+    + '（CLI 与 MCP 共用）；MCP 新增 wechat.capabilities 工具、initialize.instructions '
+    + '自足边界、错误反馈改为可操作信息；skill 补 references/mcp-bridge.md 并改正 '
+    + 'host 侧工具名前缀。',
 } as const

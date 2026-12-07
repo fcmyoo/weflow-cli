@@ -404,6 +404,56 @@ All notable user-facing changes are recorded here. This project follows [Semanti
 
 ## Unreleased（fork 本地，未发布）
 
+- **MCP 这条路现在也有行为契约了——之前只有 CLI 和 skill 有。** MCP 的工具表一直只有
+  **41 个原子操作**，它说"能做什么"，从不说"不能做什么"。三条禁令
+  （`init` 必须用户本人交互、数据库口令捕获、前台收发消息）在 MCP 客户端里**完全不可见**，
+  而 MCP 的典型用法恰恰是"别的 agent 接本机微信数据"——那个 agent 未必装 skill，
+  于是那三条边界对它等于不存在。
+
+  三件事一起补上：
+
+  - **能力清单抽成单一事实源** `src/services/capabilities.ts`。原先那 400 行只写在
+    `bin/weflow-cli.ts` 里，CLI 与 MCP 各报一半、改一边另一边不红。现在
+    `buildCapabilities()` 同时喂 CLI、`wechat.capabilities` 与 `initialize.instructions`。
+    重构本身**逐字节零差异**——把 agent 版本号排除后，新旧两份 JSON 完全相等；
+    唯一的变化是本轮有意 bump 的 `agentVersion`（1.4.0 → 1.5.0）。
+  - **新增 `wechat.capabilities` 工具**：返回 31 条端到端工作流（每条写着 preview /
+    execute / 要不要用户确认 / **能不能由机器代做**）、`primitives` 与 `safety`。
+    默认只给 agent 相关段，`section: "all"` 给全部七段。
+  - **`initialize` 带 `instructions`**（796 字）：给**没装 skill 的客户端**一份自足的开场边界——
+    点名三条不可代做、四条要 `confirm: true`、一个写盘工具的写盘范围，
+    以及"发消息 / 改待办 / 改配置 / 写记忆故意不在工具表里"。
+
+- **MCP 工具失败不再只给一句套话。** 以前所有异常都被压成
+  「工具执行失败，请检查输入、本地配置或运行状态」——**对调用方没有可操作性**，
+  模型只会拿同样的参数反复重试。而实际错误里恰恰有可直接照做的信息
+  （「contact 匹配到多个会话，请使用会话 ID」）。现在 `describeToolError()` 分三档：
+  **保留**调用方自己能改的信息、**清洗**绝对路径与 32 位以上十六进制、**截断**到 300 字，
+  再附一句"先调 `wechat.capabilities` 确认已初始化"。
+
+- **实机跑了一次闭环，抓出两个靠读代码看不出来的缺口。** 契约补齐不等于接得上，
+  所以这次真起了一个 stdio server、按 host 的方式逐环走了一遍（协议 → 工具表 →
+  真实数据 → 文档对齐）。两个缺口：
+
+  - **未知工具只回名字。** 以前回 `(未知工具: nope)`——只说"你错了"，不说"该怎么办"。
+    调用方分不清是名字拼错、是版本旧，还是**这个动作被故意排除**（"发消息"工具本来
+    就不在表里），于是拿同一个名字反复试。现在回**最接近的候选**、**去哪看全表**，
+    以及**哪些动作是被故意排除的**。
+  - **MCP 手写的三个工具在 skill 文档里从来没有过。** `wechat.search_articles` /
+    `get_daily` / `get_concept` 不在 `TOOL_DEFS` 里，而 `references/assistant-tools.md`
+    是从 `TOOL_DEFS` **生成**的——所以它们从来不会出现在那份文档里。只装 skill 的
+    agent 因此不知道这三个工具存在。已补进 `references/mcp-bridge.md`。
+
+  新增 `test/mcp-closed-loop.test.ts`（8 条），从 host 视角走完整闭环，
+  含**双向**对齐检查（文档写了工具表要有、工具表有文档也要写）——**反向那条才查得到漏写**。
+
+- **skill 侧修了一个会让 agent 静默失败的错。** 文档里写的 host 侧工具名是
+  `mcp__weflow-cli__<工具名>`，**服务器名实际是 `weflow`**（`mcp-config` 生成的键名），
+  工具名还要带 `wechat.` 前缀——完整名字是 `mcp__weflow__wechat.list_sessions`。
+  写错不会报错，只会"工具不存在"。新增 `references/mcp-bridge.md` 讲清
+  三层分工（MCP 是手、skill 是脑、`instructions` 是边界）与四条协作规矩。
+
+
 - **视频描述重写成「先说事」——旧提示词其实在逼模型编造文字**。接上一条
   （`look_at_video` 刚做通），拿真实菜摊视频一测就露馅：输出是 **187 字的物品清点**
   （白菜、西兰花、玉米、蘑菇、塑料筐、瓷砖、落叶……），用户要的「这条在讲什么」被淹掉。

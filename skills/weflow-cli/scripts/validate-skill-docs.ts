@@ -118,6 +118,7 @@ const FILES = [
   'skills/weflow-cli/references/assistant-tools.md',
   'skills/weflow-cli/references/capabilities.md',
   'skills/weflow-cli/references/config.md',
+  'skills/weflow-cli/references/mcp-bridge.md',
 ].map(f => join(ROOT, f))
 
 /** 非命令词（英文普通词、中文、参数占位符）——出现它们不算错 */
@@ -129,6 +130,10 @@ const IGNORE = new Set([
   'ts', 'js', 'py', 'sh', 'yaml', 'yml', 'toml', 'csv', 'xml', 'sql', 'db', 'api', 'url',
   'version', 'schema', 'compat', 'capability', 'capabilities', 'workflow', 'workflows',
   'safety', 'primitive', 'primitives', 'agentversion', 'compatibility', 'read',
+  // `mcp-bridge.md` 的表格首列是**工作流字段名**与**capabilities 的 section 值**，
+  // 不是命令名：字段表讲 preview/execute 各是什么意思，section 表讲能取哪一段。
+  'preview', 'execute', 'confirmationRequired', 'machineExecutionAllowed',
+  'interactiveRequired', 'agent', 'section',
 ])
 
 const problems: string[] = []

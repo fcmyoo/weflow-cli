@@ -24,6 +24,9 @@ import { chatService } from '../src/services/chatService.js'
 import { createWeFlowEnvelope } from '../src/services/messageContract.js'
 import { resolveHttpOptions } from './httpConfig.js'
 import { startHttpServer } from './http.js'
+import { MCP_INSTRUCTIONS } from './instructions.js'
+import { describeToolError } from './errors.js'
+import { buildCapabilities, packageVersion } from '../src/services/capabilities.js'
 
 // ---- 微信公众号文章抓取 ----
 
@@ -187,11 +190,87 @@ function searchArticles(args: Record<string, any>): string {
   ).join('\n\n')
 }
 
+/**
+ * `wechat.capabilities` 默认返回的那几段——**模型真正要的是"顺序与禁令"**。
+ * `read` 段的判据是给程序读的，`platform` 是环境探测：两段都大且与决策无关。
+ */
+const AGENT_SECTIONS = ['schema', 'version', 'agentVersion', 'workflows', 'primitives', 'safety']
+
+/**
+ * `wechat.capabilities` 的返回。
+ *
+ * **默认只给 agent 相关段**：`read` 段里的 `cursorReadiness` 是给程序读的判据，
+ * `platform` 是环境探测——两段都大，而模型要的只是"顺序与禁令"。要全量
+ * 时传 `section: "all"`。数据与 `weflow-cli capabilities --json` **同源**
+ * （`src/services/capabilities.ts`），不在这里另抄一份。
+ */
+function capabilitiesText(section: unknown): string {
+  const name = String(section || 'agent').trim().toLowerCase()
+  const all = buildCapabilities({ version: packageVersion() }) as Record<string, unknown>
+  if (name === 'all') return JSON.stringify(all, null, 2)
+  if (name === 'agent') {
+    const picked: Record<string, unknown> = {}
+    for (const key of AGENT_SECTIONS) if (key in all) picked[key] = all[key]
+    return JSON.stringify(picked, null, 2)
+  }
+  if (!(name in all)) {
+    return JSON.stringify(
+      { error: `未知段：${name}`, available: ['agent', 'all', ...Object.keys(all)] },
+      null, 2,
+    )
+  }
+  return JSON.stringify({ [name]: all[name] }, null, 2)
+}
+
+/**
+ * 未知工具的回复。
+ *
+ * 旧写法只有一句 `未知工具: x`——调用方只能拿同一个名字重试。这里补上三件事：
+ * 最近似的真名（拼错时一眼能改对）、去哪看全表、以及**哪些动作是被故意排除的**
+ * （否则模型会一直找"发消息"工具，而它本来就不存在）。
+ */
+function unknownToolText(name: string, known: string[]): string {
+  const near = known
+    .map(n => ({ n, d: editDistance(name.toLowerCase(), n.toLowerCase()) }))
+    .sort((a, b) => a.d - b.d)
+    .slice(0, 3)
+    .map(x => x.n)
+  return [
+    `未知工具: ${name}`,
+    `最接近的是: ${near.join(' / ')}`,
+    '完整列表用 tools/list 查；要确认本机能力与禁令先调 wechat.capabilities。',
+    '注意：发消息 / 改待办 / 改配置 / 写助手记忆**故意不在工具表里**，这类动作请让用户自己用 CLI 做。',
+  ].join('\n')
+}
+
+/** Levenshtein 距离（只用于"猜错名"，短字符串够用，不引依赖）。 */
+function editDistance(a: string, b: string): number {
+  let prev = Array.from({ length: b.length + 1 }, (_, i) => i)
+  for (let i = 1; i <= a.length; i++) {
+    const cur: number[] = [i]
+    for (let j = 1; j <= b.length; j++) {
+      cur[j] = Math.min(
+        prev[j] + 1,
+        cur[j - 1] + 1,
+        prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1),
+      )
+    }
+    prev = cur
+  }
+  return prev[b.length]
+}
+
 /** 建一个 MCP Server（工具表与处理器）。stdio 与 HTTP 两条传输都用它，**每次都新建**无状态。 */
 export function buildServer(): Server {
   const server = new Server(
     { name: 'weflow-mcp', version: '1.0.0' },
-    { capabilities: { tools: {} } }
+    {
+      capabilities: { tools: {} },
+      // **开场自述**。这是 skill 在 MCP 这条路上的替身：客户端的模型不一定装了本仓的
+      // skill（`read_skill` 只认配置过的目录），而"代跑 init""直接发消息""把读取失败
+      // 说成没有内容"这几件事不写就会做错。内容与取舍见 instructions.ts。
+      instructions: MCP_INSTRUCTIONS,
+    }
   )
 
   // **插件工具是动态的**：`plugin.<id>.<tool>` 由本机已启用的插件决定，没有插件时这一项为空，
@@ -252,6 +331,27 @@ export function buildServer(): Server {
             to: { type: 'string', description: '结束日期 YYYY-MM-DD（含当天）' },
           },
           required: ['contact'],
+        },
+      },
+      // ---- 本服务自身的契约 ----
+      // 放在这里不是"多一个工具"，而是补上 MCP 这条路上缺的那一半：
+      // CLI 用户能敲 `weflow-cli capabilities --json`，skill 也教模型这么做；
+      // MCP 客户端的模型没有 CLI，**原先没有任何办法知道哪条工作流不能机器代做**。
+      {
+        name: 'wechat.capabilities',
+        description: '本机能力与行为契约：31 条端到端工作流（每条写着 preview / execute / '
+          + '要不要用户确认 / machineExecutionAllowed）、哪些工具会把数据送出境、哪些写盘、'
+          + '本机平台支持什么。**动手前先调它**——与 `weflow-cli capabilities --json` 同一份事实源。'
+          + '默认只回 agent 相关段（workflows/primitives/safety），要全量传 section="all"。',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            section: {
+              type: 'string',
+              description: 'agent（默认）| all | workflows | safety | primitives | read | platform '
+                + '| compatibility | version',
+            },
+          },
         },
       },
       // ---- 本地微信数据 (与 weflow-cli assistant / 微信 bot 共享工具层) ----
@@ -330,6 +430,10 @@ export function buildServer(): Server {
 
 
 
+        case 'wechat.capabilities': {
+          return { content: [{ type: 'text', text: capabilitiesText(args.section) }] }
+        }
+
         case 'wechat.export_messages': {
           return { content: [{ type: 'text', text: await exportMessagesForMcp(args) }] }
         }
@@ -340,15 +444,26 @@ export function buildServer(): Server {
             return { content: [{ type: 'text', text: await callPluginTool(name, args as Record<string, unknown>) }] }
           }
           // assistant 工具层统一分发 (wechat.list_sessions / wechat.get_messages / ...)
-          if (name.startsWith('wechat.')) {
+          //
+          // **名字先校验再分发**：`executeTool` 对未知名字只回一句 `(未知工具: x)`——
+          // 只说"你错了"，不说"该怎么办"。调用方不知道是拼错、是版本旧，还是这个动作
+          // 被故意排除，于是拿同一个名字反复试。这里提前拦住，给最近似的候选（D-504）。
+          const known = new Set([...ASSISTANT_TOOLS.map(t => t.name), 'wechat.capabilities'])
+          if (name.startsWith('wechat.') && known.has(name)) {
             const text = await executeTool(name.slice('wechat.'.length), args, MCP_TOOL_CTX)
             return { content: [{ type: 'text', text }] }
           }
-          return { content: [{ type: 'text', text: `未知工具: ${name}` }] }
+          if (name.startsWith('wechat.') || name.startsWith(PLUGIN_TOOL_PREFIX)) {
+            return { content: [{ type: 'text', text: unknownToolText(name, [...known]) }] }
+          }
+          return { content: [{ type: 'text', text: unknownToolText(name, [...known]) }] }
         }
       }
-    } catch {
-      return { content: [{ type: 'text', text: '工具执行失败，请检查输入、本地配置或运行状态' }] }
+    } catch (error) {
+      // **不要吞成一句话**：`contact 匹配到多个会话，请使用会话 ID` 是调用方自己能改的，
+      // 而旧写法把它压成"请检查输入或运行状态"，模型只能拿同一个参数反复试。
+      // 清洗与截断在 errors.ts（路径、长十六进制不外泄）。
+      return { content: [{ type: 'text', text: describeToolError(error) }] }
     }
   })
 
