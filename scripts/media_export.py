@@ -27,12 +27,14 @@ XOR key = UIN & 0xFF
 
 **两个坑**（本机踩过，值得写下来）：
 
-1. `wxid` 是账号 wxid **去掉目录后缀**。账号目录名是 `wxid_mgnjdl8034eh22_4c8e`，
-   而公式里要用 `wxid_mgnjdl8034eh22`——带上 `_4c8e` 时 12 个 UIN 候选全部解不出来，
-   去掉之后一次命中（6/6 样本）。
-2. `UIN` 不写在配置里，它是 `%APPDATA%\\Tencent\\xwechat\\{net,net_1}\\kvcomm\\` 下
-   那些 `key_*` / `*_input.statistic` **文件名里的数字**之一（同一目录里有好几个，
-   多数是版本号/时间戳）。
+1. `wxid` 是账号 wxid **去掉目录后缀**。账号目录名形如 `wxid_abcd1234efgh_1a2b`，
+   而公式里要用 `wxid_abcd1234efgh`——带上 `_1a2b` 后缀时全部 UIN 候选都解不出来，
+   去掉之后一次命中。
+2. `UIN` 不写在配置里，它是 kvcomm 目录下那些 `key_*` / `*_input.statistic`
+   **文件名里的数字**之一（同一目录里有好几个，多数是版本号/时间戳）。
+   kvcomm 的位置**按平台不同**（Windows `%APPDATA%\\Tencent\\xwechat\\{net,net_1}\\kvcomm`；
+   macOS `~/Library/Containers/com.tencent.xinWeChat/Data/Documents/app_data/{net,ilink}/kvcomm`），
+   统一由 `_wxpaths.py` 解析——见那里的模块注释（issue #21）。
 
 所以这里不"猜"UIN：把候选全试一遍，用**缩略图（`_t`）解码后的魔数**当判据
 （缩略图是明文 JPEG/PNG；原图可能是 WxAM，见下）。判据为 0 就明确报错，
@@ -72,6 +74,8 @@ except Exception:  # noqa: BLE001 - 老解释器没有 reconfigure 就维持原�
     pass
 
 from _utils import load_config, output_root  # noqa: E402
+from _wxpaths import kvcomm_dirs  # noqa: E402
+from _cli import emit  # 方向 4：统一信封（排版与 ensure_ascii 保持原样）
 
 V2_MAGIC = b'\x07\x08V2\x08\x07'
 HEADER = 15
@@ -105,14 +109,25 @@ def find_uin_candidates(kvcomm_dirs: list[pathlib.Path]) -> list[int]:
     return sorted(seen)
 
 
-def wxid_variants(wxid: str) -> list[str]:
-    """wxid 的候选写法：原样、以及去掉末尾 `_xxxx` 目录后缀。
+_DIR_SUFFIX = re.compile(r'^(.+)_[0-9a-f]{4}$')
 
-    实测（本机）：公式里用的是**去掉后缀**的那个；带后缀一个都解不出来。
+
+def wxid_variants(wxid: str) -> list[str]:
+    """wxid 的候选写法：去掉末尾 `_xxxx` 目录后缀的那个（优先）+ 原样。
+
+    实测（Windows 本机）：公式里用的是**去掉后缀**的那个；带后缀一个都解不出来。
+
+    为什么后缀剥离**不限定 `wxid_` 前缀**（issue #21）：微信 4.x 的账号目录名是
+    `<账号标识>_<4 位十六进制>`，而这个标识不一定是 `wxid_` 开头——报障用户用的是
+    自定义微信号目录（形如 `<custom_id>_a1b2`）。原来只剥 `wxid_...`，这类用户
+    一个变体都不生成，于是"UIN 拿到了也解不开"。
+
+    保守起见只剥**恰好 4 位十六进制**的后缀，并要求剩余部分至少 4 个字符：
+    放宽到"任意 `_` 后缀"会误伤本身就以 `_abcd` 结尾的 wxid。
     """
     out = [wxid]
-    m = re.match(r'^(wxid_[0-9a-zA-Z]+)_[0-9a-f]{4}$', wxid or '')
-    if m:
+    m = _DIR_SUFFIX.match(wxid or '')
+    if m and len(m.group(1)) >= 4:
         out.insert(0, m.group(1))
     return out
 
@@ -275,9 +290,12 @@ def calibrate(samples: list[pathlib.Path], cands: list[int], wxids: list[str]) -
 
 
 def _kvcomm_dirs() -> list[pathlib.Path]:
-    import os
-    base = pathlib.Path(os.environ.get('APPDATA') or pathlib.Path.home()) / 'Tencent' / 'xwechat'
-    return [base / 'net' / 'kvcomm', base / 'net_1' / 'kvcomm', base / 'ilink' / 'kvcomm']
+    """候选 kvcomm 目录（平台差异与真机布局见 `_wxpaths.py` 的模块注释）。
+
+    这一条原先是硬编码的 `%APPDATA%\\Tencent\\xwechat`，macOS 上必然 0 个候选——
+    issue #21 的"密钥解不开"就是这么来的。
+    """
+    return kvcomm_dirs()
 
 
 def _months_between(since: str | None, until: str | None) -> set[str] | None:
@@ -341,6 +359,16 @@ def main() -> int:
         print('  [ERROR] 解不开任何样本：UIN 候选 %d 个、wxid 变体 %s 都试过了。'
               % (len(cands), wxid_variants(wxid)))
         print('          可能客户端换了密钥推导（格式仍是 V2）。不要硬试，先更新本脚本的标定。')
+        if sys.platform == 'darwin':
+            # 2026-12-05 真机结论**反转过一次**，这里留档，免得下次又走回头路：
+            # 起初我用一个独立探针（先 AES 解 16 字节、再异或）去试 414 个候选数字，
+            # 全灭，于是写下"macOS 4.2.1 的密钥推导变了"。**那是探针自己算错了**——
+            # 本文件里的 decrypt_v2 是"先按 xor_size 异或整块、再 AES"，它一直是对的。
+            # 同一台机器上 `media-export --dry-run` 一次就标定出 UIN/wxid 并解出 JPEG。
+            # 所以 darwin 分支只是**失败时的兜底提示**，不能再声称"平台推导不同"。
+            print('          注意：macOS 上这条路是实测可用的（Ventura + 微信 4.2.1，')
+            print('          真机解出过多张 JPEG）。这里失败通常意味着候选/样本不对，')
+            print('          先看 `--kvcomm` 指到的目录和 `--wxid` 是否正确。')
         return 1
     if calib:
         print(f'  密钥标定: UIN={calib[0]} wxid={calib[1]}')
@@ -448,7 +476,7 @@ def main() -> int:
         'failures': failures[:20],
     }
     if args.json:
-        print(json.dumps(summary, ensure_ascii=False))
+        emit(summary)
     else:
         print(f"\n  ✓ 完成：图片 {stats['images']} · 视频 {stats['videos']}"
               f" · 跳过 {stats['skipped']} · {stats['bytes'] / 1024 / 1024:.1f} MB")

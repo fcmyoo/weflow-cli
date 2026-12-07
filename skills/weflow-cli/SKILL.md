@@ -31,7 +31,7 @@ description: >
 | **收藏 / 朋友圈 / 媒体**：收藏的文章、朋友圈动态、图片文件在哪 | `fav` `sns` `media` `ledger` |
 | **看聊天里的照片 / 视频**：图里是什么、视频在拍什么 | **问助手**（`look_at_image` / `look_at_video`） |
 | **导出存档**：聊天记录、批量导出、图片视频、表情包、证据包 | `export` `export-batch` `media-export` `emoji` `evidence` `evidence-review` |
-| **搜索与问答**：按意思找、按字面找、带引用的答案、RAG | `search` `chat` `ask` `search-index` |
+| **搜索与问答**：按意思找、按字面找、带引用的答案、RAG | `search` `search-messages` `chat` `ask` `search-index` |
 | **关系洞察**：谁在等我回话、关系冷热、欠账、线索、那年今日、共同群 | `awaiting` `bonds` `promises` `leads` `today` `network` `timeline` |
 | **知识库**：概念页、Obsidian、笔记成卡、端到端流水线 | `wiki` `vault` `obsidian` `pipeline` `chat-notes` `fav-notes` `article-notes` `pdf-notes` `user-notes` |
 | **公众号**：日报、推送统计、本地阅读器 | `daily` `daily-stats` `daily-server` |
@@ -42,10 +42,9 @@ description: >
 | **环境与权限**：体检、初始化、密钥、配置、登录、收发、黑白名单、审计 | `check` `setup` `init` `dbkey` `scan` `capture-passphrase` `config` `login-wechat` `logout-wechat` `send` `listen` `whitelist` `blacklist` `audit` `import` |
 | **接入**：MCP 配置、能力清单 | `mcp-config` `capabilities` |
 
-**不用于**：代替用户发送消息（除非用户明确要求且用 `draft --pick N --send`）、
-访问他人账号数据、绕过设备权限。
+**不用于**：代替用户发消息（除非明确要求且用 `draft --pick N --send`）、访问他人数据、绕过设备权限。
 
-### 助手侧还有 40 个工具（CLI 没有对应命令）
+### 助手侧还有 44 个工具（CLI 没有对应命令）
 
 微信里的助手有一整套工具面，**CLI 命令里没有对应物**——要它们就用 `panel --ask`。
 完整清单见 `references/assistant-tools.md`；最常用的一组：
@@ -54,14 +53,14 @@ description: >
 `search_semantic`（按意思搜） `read_document`（本地 Word/Excel/PPT/PDF/HTML）
 `draft_reply`（**只起草，绝不发送**） `save_memory` `obsidian_search`
 
-> 工具面**随本机配置变化**。查实际可用：`weflow-cli capabilities --json`。
-> 助手侧的命令名是 `mcp__weflow-cli__<工具名>`。
+> 工具面**随本机配置变化**，查实际可用：`capabilities --json`。
+> 助手侧命令名是 `mcp__weflow-cli__<工具名>`。
 
 ### 插件（`plugin`）
 
 把**外部 MCP server** 的工具并进工具面（进程外运行，**默认逐次确认**）：
 `plugin list` `plugin add <目录>` `plugin doctor` `plugin trust <id>` `plugin run <id>`。
-**插件起不来时它的工具根本不会出现**（表现为"工具不存在"而不是报错），先跑 `plugin doctor`。
+**插件起不来时工具根本不出现**（表现为"工具不存在"而非报错），先跑 `plugin doctor`。
 
 ## 两条路：CLI 命令，还是问助手
 

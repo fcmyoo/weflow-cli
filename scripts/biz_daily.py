@@ -12,6 +12,7 @@
     README.md          # 总索引
     <公众号>-<标题>.md  # 每篇文章
 """
+from __future__ import annotations
 
 import sys
 import os
@@ -35,11 +36,11 @@ from _utils import (call_deepseek, load_config, decrypt_lock, get_api_key,
                     excluded_topics, record_source_topics, load_source_topics,
                     source_prior_candidates, source_topics_path)
 
-try:
-    from sqlcipher3 import dbapi2 as sqlcipher
-except ImportError:
-    print("请安装: pip install sqlcipher3")
-    sys.exit(1)
+# sqlcipher3 **只**在需要读本地库那一步 import（见 `_session_publish_days()`）。
+# 为什么要延迟：`daily --rss-feed ...` 是完全不碰微信库的路径，而它在 macOS 上曾因为
+# 这条顶层 import 直接退出——真机（Ventura + 系统 Python 3.9）实测：sqlcipher3 没有 macOS
+# 预编译轮子，用户按提示装完 brew 之前，连"只抓 RSS 出日报"都跑不了。纯网络管线不该被
+# 一个它用不到的本地库依赖挡住。
 
 # scrapling 按需导入（仅在 fetch_article fallback 时需要）
 # 完整安装: pip install scrapling html2text playwright
@@ -213,8 +214,15 @@ def session_activity(config, biz_db_path, days=3):
 
     读不到就返回 `{}`：这只是诊断信息，不该让日报失败。
     """
+    import nt_common
     from _utils import decrypt_lock
     import os
+    try:
+        # 延迟导入：没有 sqlcipher3 时这段只是"读不到公众号上次推送时间"，
+        # 不该让整份日报失败（这一函数本来就是诊断性信息，读不到就返回 {}）。
+        from sqlcipher3 import dbapi2 as sqlcipher
+    except ImportError:
+        return {}
     try:
         pass_enc = str(config.get('favPassphrase', '') or config.get('decryptKey', ''))
         if not pass_enc:
@@ -226,7 +234,7 @@ def session_activity(config, biz_db_path, days=3):
             return {}
         with open(sdb, 'rb') as fh:
             salt = fh.read(16)
-        key = hashlib.pbkdf2_hmac('sha512', passphrase, salt, 256000, dklen=32).hex()
+        key = nt_common.derive_key_from_salt(salt, passphrase.hex())
         conn = sqlcipher.connect(sdb)
         cur = conn.cursor()
         cur.execute(f'PRAGMA key = "x\'{key}{salt.hex()}\'"')
@@ -240,7 +248,9 @@ def session_activity(config, biz_db_path, days=3):
             result[day] = result.get(day, 0) + 1
         conn.close()
         return result
-    except Exception:
+    except Exception as exc:
+        # **别静默**：这一段直接决定日报里「当天活跃会话统计」有没有内容；吞掉就是「看起来没有」而不是「读失败了」。
+        print(f'[WARN] 当天活跃会话统计读取失败: {exc}', file=sys.stderr)
         return {}
 
 
@@ -304,7 +314,9 @@ def browser_history_articles(date_str, tz, limit=300):
                 'timestamp': int(when.timestamp()),
             })
         return out
-    except Exception:
+    except Exception as exc:
+        # **别静默**：这一段直接决定日报里「浏览记录」有没有内容；吞掉就是「看起来没有」而不是「读失败了」。
+        print(f'[WARN] 浏览记录读取失败: {exc}', file=sys.stderr)
         return []
 
 
@@ -365,15 +377,50 @@ def feed_memory_articles(date_str, tz, limit=500):
                 'timestamp': ts,
             })
         return out
-    except Exception:
+    except Exception as exc:
+        # **别静默**：这一段直接决定日报里「信息流」有没有内容；吞掉就是「看起来没有」而不是「读失败了」。
+        print(f'[WARN] 信息流读取失败: {exc}', file=sys.stderr)
         return []
 
 
+def article_identity(url: str) -> str:
+    """公众号文章的身份键：`__biz | mid | idx`。
+
+    为什么不能直接拿 url 当键：同一篇文章在库里的 url 会带不同的 `chksm`（每次抓取
+    都会变的校验和），`scene`/`xtrack` 也会变，`#rd` 片段时有时无。2026-12-06 实测：
+    一条群发的顶层 `<appmsg><url>` 与 `<mmreader><category><item>` 里的第一篇是**同一篇**
+    （`__biz`/`mid`/`idx`/`sn` 全同、只有 `chksm` 不同），按整条 url 去重会把它算成两篇——
+    12-05 那天因此多出 318 条重复。
+
+    `idx` 缺省时退回 `biz|mid|sn`；`__biz`/`mid` 都没有（不是公众号文章）时退回去掉
+    片段与 chksm 的 url。
+    """
+    raw = str(url or '').strip()
+    if not raw:
+        return ''
+    from urllib.parse import urlsplit, parse_qs
+    parts = urlsplit(raw.split('#')[0])
+    if 'mp.weixin.qq.com' not in parts.netloc:
+        return raw.split('#')[0]
+    query = parse_qs(parts.query)
+
+    def first(key: str) -> str:
+        values = query.get(key) or []
+        return values[0] if values else ''
+
+    biz, mid, idx, sn = first('__biz'), first('mid'), first('idx'), first('sn')
+    if biz and mid:
+        if idx:
+            return f'{biz}|{mid}|{idx}'
+        return f'{biz}|{mid}||{sn}'
+    return raw.split('#')[0]
+
+
 def _article_key(entry):
-    """同一篇文章的合并键：url 优先（微信文章 url 唯一），没有 url 时退回标题+时间。"""
+    """同一篇文章的合并键：文章身份优先，没有 url 时退回标题+时间。"""
     url = str(entry.get('url') or '').strip()
     if url:
-        return url
+        return article_identity(url) or url
     title = str(entry.get('title') or '').strip()
     if not title:
         return ''
@@ -553,6 +600,14 @@ def _classify_with_jev(client, title, body, topics, noise=None):
 # 把它排在那条串行的 LLM 循环里一篇一篇等。并发数克制一些：服务 2026-09-15 才上线，
 # 打满了会返回 529（已实测遇到过），并发拉高只会换来一堆重试。
 JEV_WORKERS = 6
+
+# 这些账号在 Name2Id 里也有 Msg_ 表，但推的是系统通知（订单/优惠券/登录提醒），
+# 不是文章。枚举公众号时按用户名排除——不能按"有没有 Msg_ 表"判断，否则会混进日报。
+SYSTEM_ACCOUNTS = frozenset({
+    'notifymessage',
+    'brandprivatemsg@hardcode',
+    'weixinguanhaozhushou',
+})
 # 图片并发。取的是 qpic.cn（微信 CDN），浏览器本来就并发取图；串行只是实现选择。
 # 实测每张 0.37s、135 KB、一篇 14–31 张，串行下来 190 篇约 18 分钟。
 IMAGE_WORKERS = 6
@@ -1155,17 +1210,20 @@ def download_images_to_local(markdown: str, images_dir: Path,
     return markdown, url_mapping
 
 
-def extract_article_info(content_bytes: bytes) -> dict:
-    """Extract title, digest, URL, full text from protobuf message_content."""
+def _decompress_message(content_bytes) -> str:
+    """消息体是 zstd 压缩的 XML；解不开时按原文处理（旧版本/未压缩的库）。"""
     import zstandard as zstd
     if isinstance(content_bytes, str):
         content_bytes = content_bytes.encode('utf-8', errors='ignore')
     dctx = zstd.ZstdDecompressor()
     try:
-        text = dctx.decompress(content_bytes).decode('utf-8', errors='ignore')
-    except:
-        text = content_bytes.decode('utf-8', errors='ignore')
+        return dctx.decompress(content_bytes).decode('utf-8', errors='ignore')
+    except Exception:
+        return content_bytes.decode('utf-8', errors='ignore')
 
+
+def _parse_article_fields(text: str) -> dict:
+    """从一段 appmsg XML（整条消息或其中一个 <item>）里取一篇的字段。"""
     info = {
         'title': '',
         'digest': '',
@@ -1177,7 +1235,7 @@ def extract_article_info(content_bytes: bytes) -> dict:
     titles = re.findall(r'<title[^>]*><!\[CDATA\[(.*?)\]\]></title>', text)
     if titles:
         info['title'] = titles[0]
-    elif not titles:
+    else:
         titles_plain = re.findall(r'<title[^>]*>(.*?)</title>', text)
         if titles_plain:
             info['title'] = titles_plain[0]
@@ -1220,6 +1278,51 @@ def extract_article_info(content_bytes: bytes) -> dict:
         info['cover'] = covers[0]
 
     return info
+
+
+def extract_article_infos(content_bytes) -> list[dict]:
+    """把一条群发消息拆成**所有**文章。
+
+    一次公众号群发可以带 1–8 篇图文（结构上是若干个 `<item>`，同一 `mid` 下 `idx=1..N`），
+    而顶层 `<appmsg>` 只对应第一篇。2026-12-06 在生产库上实测：一天 326 条消息里有 93 条
+    是多图文，按 URL 去重后共 848 篇，而只取第一篇的实现只拿到 285 篇（32%）。
+    所以这里必须遍历所有 `<item>`，不能只读第一个 `<title>`/`<url>`。
+    """
+    text = _decompress_message(content_bytes)
+    blocks = re.findall(r'<item>(.*?)</item>', text, re.DOTALL)
+    # **顶层 `<appmsg><url>` 那一篇必须算上**：它是本次群发的第一篇，而
+    # `<mmreader><category><item>` 里装的是其余篇。两者不是重复——2026-12-06 实测
+    # 12-05：顶层 326 篇 + item 里 527 篇 = 853 条路径，按 URL 去重后 850 篇。
+    # 只解析 item 会丢掉每条消息的第一篇；只解析顶层会丢掉其余篇。
+    candidates = [text] + blocks
+    infos = [_parse_article_fields(block) for block in candidates]
+
+    # 顶层 `<appmsg><url>` 与 `<mmreader><category><item>` 里的第一篇常常是**同一篇**，
+    # 只是 url 的 `chksm` 不同。所以按**文章身份**（`article_identity`）去重，而不是整条 url。
+    out: list[dict] = []
+    seen = set()
+    for info in infos:
+        if not info['title']:
+            continue
+        key = article_identity(info['url']) or info['title']
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(info)
+    return out
+
+
+def extract_article_info(content_bytes: bytes) -> dict:
+    """Extract title, digest, URL, full text from protobuf message_content.
+
+    保留单篇签名以兼容既有调用与测试；需要一条消息里的全部图文时用
+    `extract_article_infos`。
+    """
+    infos = extract_article_infos(content_bytes)
+    if infos:
+        return infos[0]
+    return {'title': '', 'digest': '', 'url': '', 'cover': '', 'local_text': ''}
+
 
 
 def sanitize_filename(name: str) -> str:
@@ -1386,8 +1489,22 @@ def main():
 
     # Find today's articles
     if c is not None:
-        c.execute("SELECT user_name FROM Name2Id WHERE user_name LIKE 'gh_%'")
-        biz_users = [row[0] for row in c.fetchall()]
+        # 微信 4.x 里公众号的 username **不一定以 `gh_` 开头**：有的号用自定义英文名
+        # （媒体号常见），有的用 `wxid_` 形式。只认 `gh_` 前缀会把这些号整批漏掉——
+        # 2026-12-06 实测每天约 80 篇。
+        # 改成"凡是有自己 Msg_<md5> 表的都算"，再排除系统通知号。
+        c.execute("SELECT user_name FROM Name2Id")
+        all_users = [row[0] for row in c.fetchall() if row[0]]
+        table_names = {
+            row[0] for row in c.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'Msg_%'"
+            )
+        }
+        biz_users = [
+            user for user in all_users
+            if 'Msg_' + hashlib.md5(user.encode()).hexdigest() in table_names
+            and user not in SYSTEM_ACCOUNTS
+        ]
     else:
         biz_users = []
     if source_filters:
@@ -1410,29 +1527,31 @@ def main():
             for create_time, content in c.fetchall():
                 if not content:
                     continue
-                info = extract_article_info(content)
-                if not info['title']:
-                    continue
-                # 过滤支付/服务通知（非真实文章）
-                t = info['title']
-                if any(t.startswith(p) for p in ('已支付', '已扣费', '支付成功', '扣费预通知', '你已关闭', '下单成功')):
-                    continue
-                if '自动续费' in t and '微信支付' in name_map.get(user, user):
-                    continue
-                articles.append({
-                        'account': user,
-                        'account_name': name_map.get(user, user),
-                        'source_category': get_source_category(
-                            source_categories, user, name_map.get(user, user)
-                        ) if source_filters else '',
-                        'title': info['title'],
-                        'digest': info['digest'],
-                        'url': info['url'],
-                        'cover': info['cover'],
-                        'local_text': info['local_text'],
-                        'time': datetime.fromtimestamp(create_time, tz=tz).strftime('%H:%M'),
-                        'timestamp': create_time,
-                    })
+                # 一条群发可能带 1–8 篇，必须全部收下（只取第一篇会丢掉约 2/3，
+                # 见 extract_article_infos 的说明）。
+                for info in extract_article_infos(content):
+                    if not info['title']:
+                        continue
+                    # 过滤支付/服务通知（非真实文章）
+                    t = info['title']
+                    if any(t.startswith(p) for p in ('已支付', '已扣费', '支付成功', '扣费预通知', '你已关闭', '下单成功')):
+                        continue
+                    if '自动续费' in t and '微信支付' in name_map.get(user, user):
+                        continue
+                    articles.append({
+                            'account': user,
+                            'account_name': name_map.get(user, user),
+                            'source_category': get_source_category(
+                                source_categories, user, name_map.get(user, user)
+                            ) if source_filters else '',
+                            'title': info['title'],
+                            'digest': info['digest'],
+                            'url': info['url'],
+                            'cover': info['cover'],
+                            'local_text': info['local_text'],
+                            'time': datetime.fromtimestamp(create_time, tz=tz).strftime('%H:%M'),
+                            'timestamp': create_time,
+                        })
         except:
             pass
 

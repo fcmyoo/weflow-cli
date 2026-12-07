@@ -50,8 +50,12 @@ export class ChatService {
     const key4x = configService.get('decryptKey')
     const key3x = configService.get('decryptKey3x')
 
+    // dbKeyMap（按盐的每库密钥表）也算 4.x 的凭据：macOS/Linux 上拿不到 decryptKey、
+    // 但 `dbkey --scan-macos` 能给出每库密钥时，只有 dbPath + dbKeyMap 也是可用的。
+    // 少了这一条，用户明明扫到了密钥，`sessions` 还会说"还没配置"（2026-12-05 实测）。
+    const hasKeyMap = !!configService.get('dbKeyMap')
     if (dbPath3x && key3x) return '3.x'
-    if (dbPath4x && key4x) return '4.x'
+    if (dbPath4x && (key4x || hasKeyMap)) return '4.x'
 
     return null
   }
@@ -114,8 +118,12 @@ export class ChatService {
     const ntDbPath = configService.get('ntDbPath')
     const ntKey = configService.get('ntKey')
     const ntSalt = configService.get('ntSalt')
-    if (ntDbPath && ntKey && ntSalt && existsSync(ntDbPath)) {
-      this.ntCore = new NtCore(ntDbPath, ntKey, ntSalt)
+    // 有 dbKeyMap 时不需要 ntKey/ntSalt：`nt_common.derive_database_key` 会按每个库
+    // 自己的 salt 去 dbKeyMap 里精确取（macOS 4.2.1 就是靠这条路读通的）。
+    const ntReady = !!(ntDbPath && existsSync(ntDbPath)
+      && ((ntKey && ntSalt) || hasKeyMap))
+    if (ntReady) {
+      this.ntCore = new NtCore(ntDbPath, ntKey || '', ntSalt || '')
       // 自动发现 contact.db 路径
       if (this.ntCore.autoDetectContactDb()) {
         const allConfig = configService.getAll()
@@ -441,6 +449,20 @@ export class ChatService {
     return false
   }
 
+  /** 朋友圈的评论与点赞（`SnsMessage_tmp3`）。NT 通道才有；WCDB 通道暂不支持。 */
+  async getSnsComments(opts: { tid?: string; limit?: number } = {}): Promise<{ success: boolean; feeds?: any[]; error?: string }> {
+    if (!this.ntCore) {
+      return { success: false, error: '评论/点赞目前只支持 NT 通道（需 sns.db 密钥）' }
+    }
+    const snsPath = configService.get('snsDbPath')
+    const snsKey = configService.get('snsKey')
+    const snsSalt = configService.get('snsSalt')
+    if (!snsPath || !snsKey || !snsSalt) {
+      return { success: false, error: '缺少 sns.db 配置，请先运行 weflow-cli sns capture-key' }
+    }
+    return this.ntCore.getSnsComments(snsPath, snsKey, snsSalt, opts)
+  }
+
   async getSnsTimeline(opts: {
     limit?: number
     offset?: number
@@ -448,6 +470,7 @@ export class ChatService {
     keyword?: string
     startTime?: number
     endTime?: number
+    withComments?: boolean
   } = {}): Promise<{ success: boolean; timeline?: any[]; error?: string }> {
     if (!this.isSnsSupported()) {
       return { success: false, error: '当前数据通道不支持朋友圈查询 (需 4.x WCDB 或 NT+sns 配置)' }

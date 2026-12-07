@@ -19,7 +19,7 @@ The tool returns a JSON string with `schema: "weflow-message/v1"` and `coverage`
 
 This tool is read-only. It does not expose database paths, keys, configuration, or unrestricted filesystem access, and it does not invoke AI. Unknown WeChat message codes remain in the output with their original `localType` and `messageType: "other"`.
 
-weflow-cli exposes article, knowledge-base, and selected local-data functions through an MCP server over stdio. The server reads the project's local `output/` directory and only contacts external services when a requested tool requires it. The available inventory follows `mcp-server/index.ts`; do not hard-code a tool count in client documentation.
+weflow-cli exposes article, knowledge-base, and selected local-data functions through an MCP server over stdio. The server reads the same output root as the CLI (`resolveOutputRoot()`) and only contacts external services when a requested tool requires it. The available inventory follows `mcp-server/index.ts`; do not hard-code a tool count in client documentation.
 
 External article fetching accepts only credential-free HTTPS URLs on the exact `mp.weixin.qq.com` host. Redirects must remain on that host and all network reads have finite timeout, redirect, result-count, and response-size limits.
 
@@ -34,21 +34,37 @@ weflow-cli mcp-config --output .mcp.json --yes
 
 Without `--output`, `weflow-cli mcp-config` remains a read-only command that prints the configuration to stdout.
 
-The generated server starts with Node.js and `tsx`:
+The generated server starts the `weflow-mcp` binary shipped with the npm package — no `tsx`, no source
+checkout, and no `cwd` required:
 
 ```json
 {
   "mcpServers": {
     "weflow": {
       "command": "npx",
-      "args": ["tsx", "mcp-server/index.ts"],
-      "cwd": "${workspaceFolder}"
+      "args": ["-y", "weflow-mcp"]
     }
   }
 }
 ```
 
-Copy this entry into your MCP client's configuration and ensure `cwd` points to the cloned weflow-cli directory. Restart the client after saving the configuration.
+If the CLI is installed globally, `weflow-mcp` can be used directly as `command` instead of `npx`.
+Copy this entry into your MCP client's configuration and restart the client after saving.
+
+**Do not use `npx -y weflow-cli` as the MCP command**: with no arguments `weflow-cli` starts its
+interactive menu, not the MCP server, so the client will never complete the `initialize` handshake.
+
+For development from a source checkout, add `--source` to get the old `tsx`-based entry
+(point `cwd` at the checkout):
+
+```powershell
+weflow-cli mcp-config --source
+```
+
+The server reads its data from the same root as the CLI (`resolveOutputRoot()`: `WEFLOW_OUTPUT_DIR`,
+else the package's `output/` when writable, else `~/.weflow-cli/output`). On a global Linux install
+the package directory is root-owned, so both CLI writes and MCP reads resolve to the home fallback —
+they stay in sync.
 
 ## HTTP transport (opt-in)
 
@@ -115,11 +131,15 @@ client-local config that is not in version control.
 | `wechat.search_favorites` | Search WeChat favorites (official-account articles, notes, links). | Decrypted WeChat database |
 | `wechat.read_favorite` | Fetch and read the body of a favorited article. | Decrypted WeChat database, network access |
 | `wechat.get_daily_report` | Filter daily reports by topic/keyword with AI summaries. | `output/biz-daily/` |
+| `wechat.read_article` | Read the full text of one daily-report article by its source id (`YYYY-MM-DD-title`), i.e. a name from a concept page's “sources” list. | `output/biz-daily/` |
+| `wechat.trace_concepts` | How two concepts are connected: shortest path along the concept pages' "related concepts" links. | `output/wechat-vault/` |
+| `wechat.concept_bridges` | Concepts that are common neighbours of two concepts (what they share), with each side's hop distance. | `output/wechat-vault/` |
 | `wechat.get_sns` | Read the Moments timeline or statistics. | Decrypted WeChat database |
 | `wechat.get_weread` | Read WeRead shelf, notebooks, or search books. | `wereadApiKey` config |
 | `wechat.get_todos` | List todos extracted from chat history. | `scripts/extract_todos.py`, Python |
 | `wechat.search_knowledge` | Fuzzy-search concept pages in the knowledge base. Searches **one of the two lines by default** (the article one); pass `line: "chat"` or `"all"` for the conversation line. | Vault Wiki output |
 | `wechat.search_memory` | Search long-term assistant memory. | `~/.weflow-cli/assistant_memory.json` |
+| `wechat.search_messages` | Keyword search across **all** local chat history, with optional date range and conversation type; returns the conversation, time and matched snippet. Local only - nothing leaves the machine. | Decrypted WeChat FTS index |
 | `wechat.search_chats` | Find which conversation discussed something (literal words). | Decrypted WeChat database, **words leave the machine - `confirm: true` required** |
 | `wechat.search_semantic` | Find chat messages by meaning, not literal words. Defaults to the article line; pass `line: "chat"` or `"all"`. Pass `with_text: true` when the **content** is wanted rather than titles: each hit then carries up to ~1500 characters of the local article body (from the daily markdown, or the shared fetch cache) instead of an 80-character snippet. | `dashscopeApiKey` config, network - **query and hits leave the machine, `confirm: true` required** |
 | `wechat.who_owes_reply` | Rank the conversations waiting on a reply. | Decrypted WeChat database, **text leaves the machine - `confirm: true` required** |

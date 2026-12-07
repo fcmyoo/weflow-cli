@@ -48,9 +48,12 @@ scripts/regen_wsl_keys.mjs
 !docs/NT_DATABASES.md
 !docs/SNS_GUIDE.md
 !docs/DECISIONS.md
+!docs/TESTING.md
 !docs/AGENT.md
 !docs/AGENT_ITERATIONS.md
 !docs/AGENT_EXPERIMENTS.md
+!docs/AGENT_TUNING.md
+!docs/AGENT_TUNING.en.md
 !docs/VERSION_METHODS.md
 !docs/LINUX.md
 !docs/LINUX.en.md
@@ -72,7 +75,10 @@ scripts/regen_wsl_keys.mjs
 !docs/FUNCTIONAL-IMPROVEMENT-SPEC.md
 !docs/SYNC_CONTRACT.md
 !docs/NEXT_ACTIONS.md
+!docs/OPTIMIZATION_AUDIT.md
 !docs/POSITIONING.md
+!docs/COMMANDS.md
+!docs/FAQ.md
 !docs/DEEPSEEK_V4_FLASH施工文档.md
 !docs/JEV应用施工文档.md
 !docs/VISION-MODELS.md

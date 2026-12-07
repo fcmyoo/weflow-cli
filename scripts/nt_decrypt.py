@@ -16,6 +16,11 @@ import re
 import hmac
 import struct
 import hashlib
+# 同目录模块：`python -c "import nt_decrypt"` 这类调用 cwd 不一定是 scripts/，
+# 显式把脚本目录放进 sys.path，别依赖调用方的 cwd。
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _cli import emit  # 方向 4：统一信封（排版与 ensure_ascii 保持原样）
+import nt_common
 import ctypes
 import sqlite3
 from ctypes import wintypes, c_void_p, c_size_t, create_string_buffer, byref, sizeof
@@ -118,6 +123,10 @@ class MEMORY_BASIC_INFORMATION(ctypes.Structure):
     ]
 
 IS_WINDOWS = os.name == 'nt'
+# macOS 上**没有**可用的进程内存扫描路径（没有 /proc，且微信带 Hardened Runtime，
+# 未关 SIP 时连 task_for_pid 都拿不到）。所以"没找到进程"这句话必须按平台说——
+# 以前在 mac 上会打"未检测到 **Linux** 微信进程"，把用户引去看 Linux 的文档。
+IS_MACOS = sys.platform == 'darwin'
 
 if IS_WINDOWS:
     kernel32 = ctypes.windll.kernel32
@@ -586,9 +595,22 @@ def load_contact_names(contact_db_path, contact_key_hex, contact_salt_hex):
     一个没关的连接会把文件锁住（同一个坑早先在这个文件的分片读取里踩过一次）。
     读了一半也保留已经拿到的名字，而不是整份丢掉。
     """
-    if not contact_db_path or not contact_key_hex or not contact_salt_hex:
+    if not contact_db_path or not os.path.isfile(contact_db_path):
         return {}
-    if not os.path.isfile(contact_db_path):
+    # 联系人库与消息分片共用同一套密钥体系：消息那边早就通过 `derive_database_key`
+    # 查 dbKeyMap（按盐精确命中），联系人这边却只认 contactKey/contactSalt 两个字段。
+    # 结果是「扫描成功、消息读得出、昵称全是 id」——同一套密钥两条入口行为不一致。
+    # 这里补上同样的查表：字段为空时按 contact.db 自己的盐去 dbKeyMap 里取。
+    if not contact_key_hex or not contact_salt_hex:
+        try:
+            from nt_common import derive_database_key
+            derived_key, derived_salt = derive_database_key(
+                contact_db_path, contact_key_hex or '', contact_salt_hex or '')
+            if derived_key and derived_salt:
+                contact_key_hex, contact_salt_hex = derived_key, derived_salt
+        except Exception:
+            pass
+    if not contact_key_hex or not contact_salt_hex:
         return {}
 
     name_map = {}
@@ -770,7 +792,11 @@ _CHROME_TMPDIRS = []          # 仅在关闭缓存时使用：退出时删掉
 _RO_CACHE_ENV = 'WEFLOW_RO_CACHE'
 _RO_TTL_SECONDS = int(os.environ.get('WEFLOW_RO_TTL_SECONDS', '3600'))
 _RO_MAX_BYTES = int(os.environ.get('WEFLOW_RO_MAX_MB', '2048')) * 1024 * 1024
-_SWEPT = False
+#: 上次 sweep 的时间戳（不是布尔）。进程级一次性标志意味着：长驻入口
+#: （panel server / MCP）里 TTL 与容量上限**只在启动那一刻生效**，活几天也不回收。
+#: 改成按间隔重扫——短进程行为不变，长驻进程自然周期清扫。
+_SWEPT_AT = 0.0
+_SWEEP_INTERVAL_SECONDS = max(60, _RO_TTL_SECONDS // 4)
 
 
 def _ro_cache_enabled():
@@ -868,14 +894,14 @@ def sweep_readonly_cache(now=None, ttl=None, max_bytes=None):
 
 def _ro_copy(src):
     """取（或建）一份只读副本，返回副本里那个 .db 的路径。"""
-    global _SWEPT
+    global _SWEPT_AT
     root = _ro_cache_root()
-    if not _SWEPT:
+    if time.time() - _SWEPT_AT >= _SWEEP_INTERVAL_SECONDS:
         try:
             sweep_readonly_cache()
         except OSError:
             pass
-        _SWEPT = True
+        _SWEPT_AT = time.time()
     key = _ro_cache_key(src)
     target = root / key
     copy = target / pathlib.Path(src).name
@@ -1037,7 +1063,7 @@ def verify_passphrase_native(passphrase_hex, db_path, internal_key_hex=''):
 
     salt = page[:16]
     mac_salt = bytes(byte ^ 0x3a for byte in salt)
-    key = hashlib.pbkdf2_hmac('sha512', raw_passphrase, salt, 256000, 32)
+    key = bytes.fromhex(nt_common.derive_key_from_salt(salt, raw_passphrase.hex()))
     mac_key = hashlib.pbkdf2_hmac('sha512', key, mac_salt, 2, 32)
 
     reserve = 16 + 64                      # IV + HMAC-SHA512
@@ -1508,6 +1534,12 @@ QUOTE_SEP = ' ｜ 引：'
 # 12733 字（引用了一整篇公众号文章）。60 会切掉近一半，120 能留住大多数完整句子，
 # 又把那个极端值压住。
 QUOTE_CLIP = 120
+# 引用回复（apptype 57）的**回复正文**上限。`<title>` 在 57 里不是标题，是这条消息自己
+# 说的话——普通文本没有长度上限，回复正文也不该有。此前它跟着标题一起走 60 字：本机 402 条
+# 真实引用回复里 8 条正文超过 60 字（最长 208 字），输出被压成固定 192 字（issue #22）。
+# 留一个上限只为"解析走偏时别把整段 XML 当正文"，4000 远大于任何真实回复。
+# **与 `src/core/appMsgFormat.ts` 的 `REPLY_CLIP` 必须相同**，否则 3.x 与 4.x 读起来不一样。
+REPLY_CLIP = 4000
 
 
 ZSTD_MAGIC = bytes([0x28, 0xB5, 0x2F, 0xFD])
@@ -1577,7 +1609,9 @@ def non_text_display(local_type, raw):
         if title.lower() in ('null', 'undefined', '0'):
             title = ''
         # 截断：解析万一走偏，也不许把一段 XML 当成标题交给下游。
-        title = _clip(title, 60)
+        # 但 57 的 `title` 是**本条消息的回复正文**，不是标题：套 60 字会把正常长度的引用
+        # 回复切掉后半段（issue #22），所以它走 REPLY_CLIP。
+        title = _clip(title, REPLY_CLIP if apptype == 57 else 60)
         # 引用消息（apptype 57）：`title` 是**回复正文**，被引用的原文在 `refermsg/content`。
         # 实测 37 条真实引用消息，被引原文中位 36 字。此前只留回复，模型看到的是一句
         # "是呀，够得意个"却不知道在回什么——引用不带原文等于没引用。
@@ -1655,6 +1689,13 @@ def _message_dict(row, sender_id_map, name_map, own_wxid, is_group=False):
     else:
         display = non_text_display(local_type, raw_content)
 
+    # 引用回复（57）的显示形态里装着**本条消息的正文**——回复正文 + 被引原文，不是标签。
+    # 下面那个 200 字上限会把长回复再切一刀，正好越线的就是本机最长的那条（208 字），
+    # 于是"放宽了 60 字上限"仍然看不到后半段（issue #22）。正文的长度已经在
+    # `non_text_display` 里由 REPLY_CLIP / QUOTE_CLIP 管住，这里不再套第二个上限。
+    carries_body = (int(local_type or 0) & 0xFFFFFFFF == APPMSG_SUBTYPE
+                    and int(local_type or 0) >> 32 == 57)
+
     return {
         "localId": row.get('local_id') or 0,
         "serverId": str(row.get('server_id') or ''),
@@ -1666,8 +1707,9 @@ def _message_dict(row, sender_id_map, name_map, own_wxid, is_group=False):
         "content": content,
         "rawContent": content,
         # 文本不截断：末尾的 `@所有人` 一类关键词正是下游筛选要用的，截掉等于静默漏消息
-        # （issue #12）。非文本仍保留 200 字的展示上限——它们是标签和标题，不是正文。
-        "parsedContent": display if local_type == 1 else display[:200],
+        # （issue #12）。非文本仍保留 200 字的展示上限——它们是标签和标题，不是正文；
+        # 但**带正文的那一类（57 引用回复）不在此列**，见上面 `carries_body`。
+        "parsedContent": display if (local_type == 1 or carries_body) else display[:200],
     }
 
 
@@ -1944,6 +1986,52 @@ def get_contacts(conns, limit=200, keyword=None):
 
 # ========== SNS (朋友圈) Queries ==========
 
+def parse_sns_media(content_str):
+    """从一条动态的 XML 里抽出媒体项（图片/视频/链接）。
+
+    为什么单独一个函数：`media_count` 只是"几个 ContentObject"，不够用 ——
+    用户要看的是**每条媒体是什么、指向哪**。字段来自 `<mediaList><media>`：
+
+        <media><id>…</id><type>2</type><sub_type>0</sub_type>
+               <url type="1" md5="…"><URL>http…</URL></url>
+               <size width="1081" height="1080" totalSize="90372"/>
+               <videoDuration>0</videoDuration>
+
+    `type` 的取值见过：2 = 图片。URL 有时为空（只缓存了缩略图），此时仍保留条目，
+    让调用方知道"这条有媒体但拿不到地址"，而不是当成没有。
+    """
+    import re
+
+    items = []
+    if not content_str:
+        return items
+    for block in re.findall(r'<media>(.*?)</media>', content_str, re.DOTALL):
+        def first(pattern, default=''):
+            m = re.search(pattern, block, re.DOTALL)
+            return m.group(1) if m else default
+
+        url = first(r'<url[^>]*>\s*<URL>([^<]*)</URL>')
+        thumb = first(r'<thumb[^>]*>\s*<URL>([^<]*)</URL>')
+        size = re.search(r'<size([^/]*)/>', block)
+        width = height = 0
+        if size:
+            wm = re.search(r'width="(\d+)"', size.group(1))
+            hm = re.search(r'height="(\d+)"', size.group(1))
+            width = int(wm.group(1)) if wm else 0
+            height = int(hm.group(1)) if hm else 0
+        md5 = first(r'<url[^>]*md5="([0-9a-fA-F]+)"')
+        items.append({
+            'type': int(first(r'<type>(\d+)</type>', '0') or 0),
+            'url': url.strip(),
+            'thumb': thumb.strip(),
+            'md5': md5.lower(),
+            'width': width,
+            'height': height,
+            'video_duration': int(first(r'<videoDuration>(\d+)</videoDuration>', '0') or 0),
+        })
+    return items
+
+
 def parse_sns_content(content_str):
     """Parse SNS content XML/Protobuf text to extract title, description, media etc."""
     result = {
@@ -1952,6 +2040,9 @@ def parse_sns_content(content_str):
         'username': '',
         'object_id': '',
         'media_count': 0,
+        'media': [],
+        'nickname': '',
+        'location': '',
     }
     if not content_str:
         return result
@@ -1992,15 +2083,87 @@ def parse_sns_content(content_str):
         elif title:
             result['content'] = title + '\n' + result['content']
 
-    # Count media (ContentObject tags)
-    result['media_count'] = len(re.findall(r'<ContentObject[ >]', content_str))
+    # 媒体明细：类型 / 地址 / 尺寸 / md5（URL 为空也保留条目）
+    result['media'] = parse_sns_media(content_str)
+    # `media_count` 以前数的是 `<ContentObject>` 标签数（一条动态通常就 1 个，哪怕里面有 9 张图），
+    # 对用户没意义。改成**媒体条目数**；没有 mediaList 的旧数据退回标签计数。
+    result['media_count'] = len(result['media']) or len(re.findall(r'<ContentObject[ >]', content_str))
+
+    # 昵称与定位：都在 LocalExtraInfo / location 里，属于"能顺手给出就别让人再查一次"
+    m = re.search(r'<LocalExtraInfo>.*?<nickname>(.*?)</nickname>', content_str, re.DOTALL)
+    if m:
+        result['nickname'] = m.group(1).strip()
+    m = re.search(r'<location[^>]*>(.*?)</location>', content_str, re.DOTALL)
+    if m and '<' not in m.group(1):
+        result['location'] = m.group(1).strip()
 
     return result
 
 
+def get_sns_comments(cursor, feed_ids=None, limit=5000):
+    """评论与点赞 —— 来自 `SnsMessage_tmp3`。
+
+    这张表 2026-12-06 之前完全没被解析过（`SnsMessage_tmp3` 有 127 行：100 条点赞、27 条评论）。
+    实测口径：
+      * `type = 2` → 评论，`content` 是正文；
+      * `type = 1` → 点赞，**没有正文**（所以别拿 content 空当解析失败）；
+      * `feed_id` 是**有符号 64 位**的动态 id，与 `SnsTimeLine.tid` 同值
+        （本机 760 条动态 / 69 个 feed_id，交集 68 —— 有 1 条 feed 在时间线里没有对应动态，
+        可能已被删或未缓存，这种情况单独留着，不丢）。
+    返回 `{feed_id(int): {'comments': [...], 'likes': [...]}}`。
+    """
+    tables = [r[0] for r in cursor.execute(
+        "SELECT name FROM sqlite_master WHERE type='table';").fetchall()]
+    if 'SnsMessage_tmp3' not in tables:
+        return {}
+
+    rows = cursor.execute(
+        'SELECT feed_id, type, create_time, from_username, from_nickname, '
+        'to_username, to_nickname, content, is_relative_me '
+        'FROM SnsMessage_tmp3 ORDER BY feed_id, create_time').fetchall()
+
+    wanted = set(feed_ids) if feed_ids else None
+    out = {}
+    budget = {}
+    for feed_id, typ, create_time, from_u, from_n, to_u, to_n, content, rel_me in rows:
+        try:
+            fid = int(feed_id)
+        except (TypeError, ValueError):
+            continue
+        if wanted is not None and fid not in wanted:
+            continue
+        slot = out.setdefault(fid, {'comments': [], 'likes': []})
+        count = budget.get(fid, 0)
+        if count >= limit:
+            continue
+        budget[fid] = count + 1
+
+        text = content or ''
+        if isinstance(text, bytes):
+            text = text.decode('utf-8', 'replace')
+        entry = {
+            'from_username': from_u or '',
+            'from_nickname': from_n or '',
+            'create_time': int(create_time or 0),
+            'is_relative_me': bool(rel_me),
+        }
+        if int(typ or 0) == 2:
+            entry['text'] = str(text)
+            entry['to_username'] = to_u or ''
+            entry['to_nickname'] = to_n or ''
+            slot['comments'].append(entry)
+        elif int(typ or 0) == 1:
+            slot['likes'].append(entry)
+    return out
+
+
 def get_sns_timeline(cursor, limit=20, offset=0, usernames=None, keyword=None,
-                     start_time=None, end_time=None):
-    """Query SNS timeline posts from SnsTimeLine table."""
+                     start_time=None, end_time=None, with_comments=False):
+    """Query SNS timeline posts from SnsTimeLine table.
+
+    `with_comments=True` 时把每条动态的评论与点赞一起带上（来自 `SnsMessage_tmp3`）。
+    默认关：多数调用只要正文，多查一张表是白花时间。
+    """
     # Check if SnsTimeLine exists, fall back to SnsTopItem_1
     tables = [r[0] for r in cursor.execute(
         "SELECT name FROM sqlite_master WHERE type='table';").fetchall()]
@@ -2076,19 +2239,49 @@ def get_sns_timeline(cursor, limit=20, offset=0, usernames=None, keyword=None,
                 username = parsed['username'] or item.get('user_name', '')
                 text = parsed['content'] or ''
                 media_count = parsed['media_count']
+                media = parsed['media']
+                nickname = parsed['nickname']
+                location = parsed['location']
             else:
                 create_time = item.get('create_time', 0) or 0
                 username = item.get('username', '') or item.get('user_name', '')
                 text = item.get('summary', '') or ''
                 media_count = 0
+                media = []
+                nickname = ''
+                location = ''
 
-            timeline.append({
+            raw_tid = item.get('tid')
+            row_item = {
                 'create_time': create_time,
                 'username': username,
+                'nickname': nickname,
                 'content': text,
                 'media_count': media_count,
+                'media': media,
+                'location': location,
+                # **字符串**：这些 id 是 19 位有符号整数，超过 JS 的 2^53，JSON.parse 会截断
+                # （实测 -3689534520228105601 → -3689534520228105700）。当键用时必须原样。
+                'tid': str(raw_tid) if raw_tid is not None else None,
                 'table': table,
-            })
+            }
+            timeline.append(row_item)
+
+        if with_comments and timeline:
+            # 一次把这张表读完，按 feed_id 归拢；比每条动态查一次快得多（127 行 vs N 次查询）。
+            feed_ids = [int(t['tid']) for t in timeline
+                        if t.get('tid') is not None and str(t.get('tid')).lstrip('-').isdigit()]
+            agg = get_sns_comments(cursor, feed_ids=feed_ids) if feed_ids else {}
+            for t in timeline:
+                try:
+                    fid = int(t['tid'])
+                except (TypeError, ValueError):
+                    continue
+                slot = agg.get(fid) or {}
+                t['comments'] = slot.get('comments', [])
+                t['likes'] = slot.get('likes', [])
+                t['comment_count'] = len(t['comments'])
+                t['like_count'] = len(t['likes'])
 
         return {'success': True, 'timeline': timeline, 'table': table}
     except Exception as e:
@@ -2143,9 +2336,18 @@ def get_sns_stats(cursor, my_wxid=None):
 
         my_posts = None
         if my_wxid and uname_col:
-            my_posts = cursor.execute(
-                f'SELECT COUNT(*) FROM [{table}] WHERE [{uname_col}] = ?',
-                (my_wxid,)).fetchone()[0]
+            # 账号目录名带 `_<4位十六进制>` 后缀（`wxid_xxx_4c8e`），而库里存的是**裸 wxid**。
+            # 直接按目录名精确比会恒为 0（2026-12-06 实测：0，前缀匹配 1666）。
+            # 所以按 `wxid_variants` 的规则生成候选（带/不带后缀），逐个计数后取最大。
+            variants = [my_wxid]
+            bare = re.sub(r'_[0-9a-f]{4}$', '', str(my_wxid))
+            if bare != my_wxid and len(bare) >= 4:
+                variants.insert(0, bare)
+            counts = []
+            for cand in variants:
+                counts.append(cursor.execute(
+                    f'SELECT COUNT(*) FROM [{table}] WHERE [{uname_col}] = ?', (cand,)).fetchone()[0])
+            my_posts = max(counts) if counts else 0
 
         return {
             'success': True,
@@ -2220,12 +2422,21 @@ def main():
     contacts_parser.add_argument('--contact-salt', default=os.environ.get('WEFLOW_CONTACT_SALT'), help='Contact DB salt hex (32 chars)')
 
     # sns-timeline command
+    sns_cm_parser = sub.add_parser('sns-comments', help='SNS comments & likes (SnsMessage_tmp3)')
+    sns_cm_parser.add_argument('--db', default=os.environ.get('WEFLOW_DB_PATH'), required=not os.environ.get('WEFLOW_DB_PATH'))
+    sns_cm_parser.add_argument('--key', default=os.environ.get('WEFLOW_NT_KEY'), required=not os.environ.get('WEFLOW_NT_KEY'))
+    sns_cm_parser.add_argument('--salt', default=os.environ.get('WEFLOW_NT_SALT'), required=not os.environ.get('WEFLOW_NT_SALT'))
+    sns_cm_parser.add_argument('--tid', type=int, default=None, help='只取这一条动态的评论/点赞（feed_id）')
+    sns_cm_parser.add_argument('--limit', type=int, default=200, help='每个 feed 最多取多少条')
+
     sns_tl_parser = sub.add_parser('sns-timeline', help='Get SNS/Moments timeline')
     sns_tl_parser.add_argument('--db', default=os.environ.get('WEFLOW_DB_PATH'), required=not os.environ.get('WEFLOW_DB_PATH'), help='Path to sns.db')
     sns_tl_parser.add_argument('--key', default=os.environ.get('WEFLOW_NT_KEY'), required=not os.environ.get('WEFLOW_NT_KEY'), help='Key hex (64 chars)')
     sns_tl_parser.add_argument('--salt', default=os.environ.get('WEFLOW_NT_SALT'), required=not os.environ.get('WEFLOW_NT_SALT'), help='Salt hex (32 chars)')
     sns_tl_parser.add_argument('--limit', type=int, default=20)
     sns_tl_parser.add_argument('--offset', type=int, default=0)
+    sns_tl_parser.add_argument('--with-comments', action='store_true',
+                               help='同时带上每条动态的评论与点赞（来自 SnsMessage_tmp3）')
     sns_tl_parser.add_argument('--usernames', default=os.environ.get('WEFLOW_QUERY_USERNAMES'), help='JSON array of usernames to filter')
     sns_tl_parser.add_argument('--keyword', default=os.environ.get('WEFLOW_QUERY_KEYWORD'), help='Search keyword')
     sns_tl_parser.add_argument('--start-time', type=int, help='Start timestamp')
@@ -2317,10 +2528,14 @@ def main():
         pid = find_weixin_pid()
         if not pid:
             if IS_WINDOWS:
-                print(json.dumps({"error": "Weixin.exe 未运行", "databases": databases}))
+                emit({"error": "Weixin.exe 未运行", "databases": databases}, ensure_ascii=True)
+            elif IS_MACOS:
+                emit({"error": "macOS 上不做进程内存扫描（没有 /proc；微信带 Hardened Runtime）。"
+                               "改用 weflow-cli capture-passphrase --write-config，或从 Windows 复制 decryptKey",
+                      "databases": databases}, ensure_ascii=True)
             else:
-                print(json.dumps({"error": "未检测到 Linux 微信进程，请确认微信已启动并登录",
-                                  "databases": databases}))
+                emit({"error": "未检测到 Linux 微信进程，请确认微信已启动并登录",
+                                  "databases": databases}, ensure_ascii=True)
             return
 
         if not args.json:
@@ -2328,11 +2543,11 @@ def main():
 
         keys, scan_err = scan_memory_keys(pid)
         if scan_err == 'permission':
-            print(json.dumps({"error": "PERMISSION_DENIED: 读取微信进程内存需要 root 或 CAP_SYS_PTRACE 权限。可使用 sudo 运行，或执行: sudo setcap cap_sys_ptrace=ep $(which python3)",
-                              "databases": databases}))
+            emit({"error": "PERMISSION_DENIED: 读取微信进程内存需要 root 或 CAP_SYS_PTRACE 权限。可使用 sudo 运行，或执行: sudo setcap cap_sys_ptrace=ep $(which python3)",
+                              "databases": databases}, ensure_ascii=True)
             return
         if scan_err == 'gone':
-            print(json.dumps({"error": "微信进程已退出，请重试", "databases": databases}))
+            emit({"error": "微信进程已退出，请重试", "databases": databases}, ensure_ascii=True)
             return
         if not args.json:
             print(f"找到 {len(keys)} 个密钥")
@@ -2346,7 +2561,7 @@ def main():
             for db in matched:
                 print(f"  {db['name']} ({db['size']/1024/1024:.1f}MB) key={db['key'][:16]}... salt={db['salt'][:16]}...")
         else:
-            print(json.dumps({"keys": keys, "databases": databases, "matched": matched}))
+            emit({"keys": keys, "databases": databases, "matched": matched}, ensure_ascii=True)
         return
 
     if args.command == 'verify':
@@ -2357,7 +2572,7 @@ def main():
                 "SELECT count(*) FROM sqlite_master WHERE type='table'"
             ).fetchone()[0]
             conn.close()
-            print(json.dumps({"success": n > 0, "tables": n}, ensure_ascii=True))
+            emit({"success": n > 0, "tables": n}, ensure_ascii=True)
         except Exception as e:
             msg = str(e).split('\n')[0][:200]
             # 密钥对但库**正被客户端写**时，副本可能不一致，sqlcipher 会误报
@@ -2371,22 +2586,22 @@ def main():
                 except Exception:
                     native = None
             if native is True:
-                print(json.dumps({"success": True, "tables": 0, "native": True,
-                                  "note": "sqlcipher 校验失败（热 WAL 副本不一致），已用文件头 HMAC 确认"}, ensure_ascii=True))
+                emit({"success": True, "tables": 0, "native": True,
+                                  "note": "sqlcipher 校验失败（热 WAL 副本不一致），已用文件头 HMAC 确认"}, ensure_ascii=True)
             elif native is False:
-                print(json.dumps({"success": False, "native": False,
-                                  "error": "文件头 HMAC 不匹配：密钥或 salt 不对"}, ensure_ascii=True))
+                emit({"success": False, "native": False,
+                                  "error": "文件头 HMAC 不匹配：密钥或 salt 不对"}, ensure_ascii=True)
             else:
-                print(json.dumps({"success": False, "error": msg}, ensure_ascii=True))
+                emit({"success": False, "error": msg}, ensure_ascii=True)
         return
 
     if args.command == 'verify-native':
         verdict = verify_passphrase_native(args.passphrase, args.db,
                                            getattr(args, 'internal_key', '') or '')
         if verdict is None:
-            print(json.dumps({"success": False, "verified": None,
+            emit({"success": False, "verified": None,
                               "error": "无法判定（文件不可读、过短，或 passphrase 不是 64 位 hex）"},
-                             ensure_ascii=True))
+                             ensure_ascii=True)
             return
 
     if args.command == 'verify-passphrase-all':
@@ -2401,8 +2616,8 @@ def main():
             results.append({'db': path, 'verified': verdict})
         ok = [r for r in results if r['verified'] is True]
         if args.json:
-            print(json.dumps({'total': len(results), 'matched': len(ok),
-                              'results': results}, ensure_ascii=True))
+            emit({'total': len(results), 'matched': len(ok),
+                              'results': results}, ensure_ascii=True)
         else:
             print(f'共 {len(results)} 个数据库，口令可解开 {len(ok)} 个')
             for r in results:
@@ -2463,8 +2678,8 @@ def main():
                    else 'none' if mode == 'none'
                    else 'partial' if matched else 'mismatch')
         if args.json:
-            print(json.dumps({'mode': mode, 'total': total, 'matched': matched,
-                              'verdict': verdict, 'detail': detail}, ensure_ascii=True))
+            emit({'mode': mode, 'total': total, 'matched': matched,
+                              'verdict': verdict, 'detail': detail}, ensure_ascii=True)
         else:
             if verdict == 'no-databases':
                 print('未找到可读的数据库（检查数据目录路径与文件权限）')
@@ -2478,7 +2693,7 @@ def main():
                 elif verdict == 'partial':
                     print('  部分库可读，其余的可能是另一套凭据（多账号/多设备混装）')
         return
-        print(json.dumps({"success": True, "verified": verdict}, ensure_ascii=True))
+        emit({"success": True, "verified": verdict}, ensure_ascii=True)
         return
 
     # Build contact name map once if contact db provided
@@ -2486,13 +2701,16 @@ def main():
     contact_db = getattr(args, 'contact_db', None)
     contact_key = getattr(args, 'contact_key', None)
     contact_salt = getattr(args, 'contact_salt', None)
-    if contact_db and contact_key and contact_salt:
-        contact_name_map = load_contact_names(contact_db, contact_key, contact_salt)
+    # 只要知道 contact.db 在哪就先试：密钥由 `load_contact_names` 统一获取
+    # （字段为空时按盐去 dbKeyMap 取）。原来的三条件与运算会让
+    # 「dbKeyMap 有密钥、contactKey 空」的机器永远加载不到名字。
+    if contact_db:
+        contact_name_map = load_contact_names(contact_db, contact_key or '', contact_salt or '')
 
     if args.command == 'sessions':
         conns = connect_message_shards(args.db, args.key, args.salt, getattr(args, 'passphrase', '') or '')
         if not conns:
-            print(json.dumps({"error": "无法打开消息数据库，请检查密钥"}, ensure_ascii=True))
+            emit({"error": "无法打开消息数据库，请检查密钥"}, ensure_ascii=True)
             return
         result = get_sessions(conns)
         if 'sessions' in result:
@@ -2503,7 +2721,7 @@ def main():
                     s for s in result['sessions']
                     if kw in (s.get('username', '') + s.get('displayName', '') + s.get('summary', '')).lower()
                 ]
-        print(json.dumps(result, ensure_ascii=True))
+        emit(result, ensure_ascii=True)
         for conn in conns:
             conn.close()
 
@@ -2515,7 +2733,7 @@ def main():
             pairs, failures = connect_message_shards_detailed(
                 args.db, args.key, args.salt, passphrase)
             if not pairs:
-                print(json.dumps({"error": "无法打开消息数据库，请检查密钥"}, ensure_ascii=True))
+                emit({"error": "无法打开消息数据库，请检查密钥"}, ensure_ascii=True)
                 return
             conns = [conn for _path, conn in pairs]
             names = [os.path.basename(path) for path, _conn in pairs]
@@ -2535,26 +2753,26 @@ def main():
         else:
             conns = connect_message_shards(args.db, args.key, args.salt, passphrase)
             if not conns:
-                print(json.dumps({"error": "无法打开消息数据库，请检查密钥"}, ensure_ascii=True))
+                emit({"error": "无法打开消息数据库，请检查密钥"}, ensure_ascii=True)
                 return
             result = get_messages(conns, args.talker, args.limit, args.offset,
                                   contact_name_map, own_wxid,
                                   from_time=args.from_time, to_time=args.to_time)
 
-        print(json.dumps(result, ensure_ascii=True))
+        emit(result, ensure_ascii=True)
         for conn in conns:
             conn.close()
 
     elif args.command == 'contacts':
         conns = connect_message_shards(args.db, args.key, args.salt, getattr(args, 'passphrase', '') or '')
         if not conns:
-            print(json.dumps({"error": "无法打开消息数据库，请检查密钥"}, ensure_ascii=True))
+            emit({"error": "无法打开消息数据库，请检查密钥"}, ensure_ascii=True)
             return
         result = get_contacts(conns, args.limit, keyword=args.keyword)
         if 'contacts' in result:
             result['contacts'] = apply_contact_names(result['contacts'], contact_name_map)
             result['contacts'] = filter_contacts(result['contacts'], args.keyword, args.limit)
-        print(json.dumps(result, ensure_ascii=True))
+        emit(result, ensure_ascii=True)
         for conn in conns:
             conn.close()
 
@@ -2564,11 +2782,35 @@ def main():
         if args.usernames:
             try:
                 usernames = json.loads(args.usernames)
-            except: pass
+            except Exception as exc:
+                # **别静默**：参数给了却被忽略，出来的是「全部」而不是「筛选后的」，
+                # 这种"接受但不生效"比报错更贵（EXP-037）。
+                print(f'[WARN] --usernames 不是合法 JSON，已忽略: {exc}', file=sys.stderr)
         result = get_sns_timeline(conn.cursor(), args.limit, args.offset,
                                    usernames, args.keyword,
-                                   args.start_time, args.end_time)
+                                   args.start_time, args.end_time,
+                                   with_comments=bool(getattr(args, 'with_comments', False)))
         print(json.dumps(result, ensure_ascii=True, default=str))
+        conn.close()
+
+    elif args.command == 'sns-comments':
+        conn, _ = connect_nt_db(args.db, args.key, args.salt)
+        feed_ids = [args.tid] if args.tid is not None else None
+        agg = get_sns_comments(conn.cursor(), feed_ids=feed_ids, limit=args.limit)
+        payload = {
+            'success': True,
+            'feeds': [
+                {
+                    'feed_id': str(fid),
+                    'comment_count': len(slot['comments']),
+                    'like_count': len(slot['likes']),
+                    'comments': slot['comments'],
+                    'likes': slot['likes'],
+                }
+                for fid, slot in sorted(agg.items())
+            ],
+        }
+        print(json.dumps(payload, ensure_ascii=True, default=str))
         conn.close()
 
     elif args.command == 'sns-usernames':
@@ -2585,7 +2827,7 @@ def main():
 
     elif args.command == 'fav-schema':
         result = get_fav_schema(args.db, args.key)
-        print(json.dumps(result, ensure_ascii=True))
+        emit(result, ensure_ascii=True)
 
     elif args.command == 'fav-list':
         result = get_favorites(args.db, args.key, args.limit, args.offset,
@@ -2597,7 +2839,7 @@ def main():
                               getattr(args, 'passphrase', '') or '',
                               tables_per_shard=args.tables_per_shard,
                               rows_per_table=args.rows_per_table)
-        print(json.dumps(result, ensure_ascii=True))
+        emit(result, ensure_ascii=True)
 
     else:
         parser.print_help()

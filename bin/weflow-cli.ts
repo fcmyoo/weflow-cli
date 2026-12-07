@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { Command } from 'commander'
+import type { AvatarResult, DraftReplyResult, ExtrasResult, GraphResult, LedgerResult } from '../src/types/pythonOutputs.js'
 import chalk from 'chalk'
 import inquirer from 'inquirer'
 import { basename, join } from 'path'
@@ -14,8 +15,9 @@ import { dbPathService } from '../src/core/dbPathService.js'
 import { keyService } from '../src/core/keyService.js'
 import { NtCore } from '../src/core/ntCore.js'
 import { configService } from '../src/services/configService.js'
+import { mergeKeyMap } from '../src/utils/keyMapMerge.js'
 import { redactForReport } from '../src/services/diagnosticReport.js'
-import { renderDiagnosticReport } from '../src/services/diagnosticReport.js'
+import { nextSteps, renderDiagnosticReport } from '../src/services/diagnosticReport.js'
 import { chatService } from '../src/services/chatService.js'
 import { emptyMessagesNote, looksLikeTalkerId } from '../src/services/messageQuery.js'
 import { exportService } from '../src/services/exportService.js'
@@ -25,6 +27,40 @@ import { resolveTalker as resolveTalkerCore } from '../src/utils/talkerUtils.js'
 import { getPythonCommand } from '../src/utils/python.js'
 import { createPythonProcessEnv, safeSubprocessError } from '../src/utils/pythonProcessEnv.js'
 import { DateRangeError, parseLocalDateOrIso, resolveExportDateRange } from '../src/utils/dateRange.js'
+// 公共 helper 已抽到 cliHelpers（方向 3）：命令域拆分时各域直接 import 它
+import {
+  parseCliInteger, requireCliChoice, requireCliDate, pythonFailureMessage, runPythonCli, runPythonCliJson,
+} from './cliHelpers.js'
+// cache 域已搬到 bin/commands/cache.ts（方向 3）
+import { registerCacheCommands } from './commands/cache.js'
+import { registerInsightCommands } from './commands/insights.js'
+import { registerExportCommands } from './commands/export.js'
+import { registerWhitelistCommands } from './commands/whitelist.js'
+import { registerSceneCommands } from './commands/scene.js'
+import { registerMessagesCommands } from './commands/messages.js'
+import { registerSendCommands } from './commands/send.js'
+import { registerMediaExportCommands } from './commands/media_export.js'
+import { registerEmojiCommands } from './commands/emoji.js'
+import { registerDailyServerCommands } from './commands/daily_server.js'
+import { registerExtrasCommands } from './commands/extras.js'
+import { resolvePackageRoot, openLocalUrl, pythonProcessEnv,
+         startDetachedDailyReader, defaultDailyDate, resolveTalker, resolveTalkerQuiet,
+         runOneExport,
+         installPromptCancelGuard} from './cliShared.js'
+import { registerSyncCommands } from './commands/sync.js'
+import { registerFavCommands } from './commands/fav.js'
+import { registerImportqchatCommands } from './commands/importQchat.js'
+import { registerAuditCommands } from './commands/audit.js'
+import { registerSkillCommands } from './commands/skill.js'
+import { registerListenCommands } from './commands/listen.js'
+import { registerLoginWechatCommands } from './commands/login_wechat.js'
+import { registerLogoutWechatCommands } from './commands/logout_wechat.js'
+import { registerSetupCommands } from './commands/setup.js'
+import { registerSessionsCommands } from './commands/sessions.js'
+import { registerContactsCommands } from './commands/contacts.js'
+import { registerAvatarCommands } from './commands/avatar.js'
+import { registerLedgerCommands } from './commands/ledger.js'
+import { registerScanCommands } from './commands/scan.js'
 import { resolvePackageRoot as resolvePackageRootFrom } from '../src/utils/packageRoot.js'
 import { resolveOutputRoot } from '../src/utils/outputRoot.js'
 import { condenseForCatalogue } from '../src/utils/text.js'
@@ -80,13 +116,13 @@ import {
   readNote,
   searchVault,
 } from '../src/services/obsidianService.js'
+import { platformCapabilities } from '../src/services/platformSupport.js'
 import { AGENT_VERSION } from '../src/services/agentVersion.js'
 
-const program = new Command()
+// 交互提示被取消（Ctrl+C / stdin 不是终端）时给一句话而不是整段堆栈，见 cliShared.isPromptCancel
+installPromptCancelGuard()
 
-function resolvePackageRoot(): string {
-  return resolvePackageRootFrom(import.meta.url)
-}
+const program = new Command()
 
 /**
  * Version reported by `--version` and `capabilities`.
@@ -107,47 +143,6 @@ function resolveCliVersion(): string {
 }
 
 const CLI_VERSION = resolveCliVersion()
-
-function pythonProcessEnv(apiKey?: string, variable = 'DEEPSEEK_API_KEY'): NodeJS.ProcessEnv {
-  return createPythonProcessEnv(apiKey ? { [variable]: apiKey } : {})
-}
-
-function parseCliInteger(value: unknown, field: string, minimum: number, maximum: number, json = false): number {
-  const parsed = Number(value)
-  if (Number.isInteger(parsed) && parsed >= minimum && parsed <= maximum) return parsed
-  const error = `${field} 必须是 ${minimum}-${maximum} 的整数`
-  if (json) console.log(JSON.stringify({ success: false, code: 'INVALID_ARGUMENT', field, error }))
-  else console.log(chalk.red(error))
-  process.exit(1)
-}
-
-/** 校验一个"只能是这几个值之一"的参数。与 `parseCliInteger` / `requireCliDate` 同一约定：
- * `--json` 时错误也得是一份 JSON —— 否则机器调用方在 stdout 上拿到的是彩色散文，解析不了。
- *
- * 抽成一个是有理由的：`--line` 的校验原本在四个命令里各写了一遍，其中三处只打散文（`vault rag`、
- * 顶层 `search`、`chat`）—— 同一份判断写四遍，就有三遍漏掉了 `--json` 分支。
- * 错误文案由 choices 生成，保证与原来逐字一致（'line 必须是 wiki、chat 或 all'）。
- */
-function requireCliChoice(value: unknown, choices: readonly string[], field: string, json = false): string {
-  const text = String(value)
-  if (choices.includes(text)) return text
-  const error = `${field} 必须是 ${choices.slice(0, -1).join('、')} 或 ${choices[choices.length - 1]}`
-  if (json) console.log(JSON.stringify({ success: false, code: 'INVALID_ARGUMENT', field, error }))
-  else console.log(chalk.red(error))
-  process.exit(1)
-}
-
-function requireCliDate(value: string, json = false): string {
-  try {
-    parseLocalDateOrIso(value)
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) throw new DateRangeError('INVALID_DATE', '日期无效')
-    return value
-  } catch {
-    if (json) console.log(JSON.stringify({ success: false, code: 'INVALID_DATE', field: 'date' }))
-    else console.log(chalk.red('date 必须是有效的 YYYY-MM-DD 日期'))
-    process.exit(1)
-  }
-}
 
 async function runConfirmedPythonMutation(options: {
   action: string
@@ -183,83 +178,26 @@ async function runConfirmedPythonMutation(options: {
     }
   }
 
-  const { execFile } = await import('child_process')
-  const { promisify } = await import('util')
-  try {
-    const { stdout } = await promisify(execFile)(getPythonCommand(), [options.script, ...options.args], {
-      timeout: options.timeout || 120_000,
-      maxBuffer: 50 * 1024 * 1024,
-      env: pythonProcessEnv(options.apiKey, options.apiKeyVariable || 'DEEPSEEK_API_KEY'),
-    })
-    if (options.cliOptions.json) console.log(JSON.stringify({ success: true, action: options.action }))
-    else console.log(stdout)
-  } catch (error) {
-    if (options.cliOptions.json) {
-      console.log(JSON.stringify({ success: false, code: 'PYTHON_MUTATION_FAILED', action: options.action, error: safeSubprocessError(error) }))
-    } else {
-      console.error(chalk.red(`\n✗ ${safeSubprocessError(error)}`))
-    }
-    process.exit(1)
-  }
-}
-
-async function openLocalUrl(url: string): Promise<void> {
-  const { spawn } = await import('child_process')
-  const command = process.platform === 'win32' ? 'rundll32.exe' : process.platform === 'darwin' ? 'open' : 'xdg-open'
-  const args = process.platform === 'win32' ? ['url.dll,FileProtocolHandler', url] : [url]
-  const child = spawn(command, args, { detached: true, stdio: 'ignore', windowsHide: true })
-  child.unref()
-}
-
-async function getDailyReaderStatus(port: number): Promise<{ running: boolean; date: string | null }> {
-  try {
-    const response = await fetch(`http://127.0.0.1:${port}/api/status`, { signal: AbortSignal.timeout(500) })
-    const status = await response.json() as { ok?: boolean; service?: string; date?: string }
-    const running = response.ok && status.ok === true && status.service === 'weflow-daily-reader'
-    return { running, date: running && status.date ? status.date : null }
-  } catch {
-    return { running: false, date: null }
-  }
-}
-
-async function startDetachedDailyReader(script: string, date: string, port: number): Promise<{
-  success: boolean
-  started: boolean
-  alreadyRunning?: boolean
-  code?: string
-}> {
-  const existing = await getDailyReaderStatus(port)
-  if (existing.running) {
-    if (existing.date === date) return { success: true, started: false, alreadyRunning: true }
-    return { success: false, started: false, code: 'DAILY_READER_PORT_IN_USE' }
-  }
-
-  const dateDir = join(resolveOutputRoot(), 'biz-daily', date)
-  if (!existsSync(dateDir)) return { success: false, started: false, code: 'DAILY_READER_DATE_NOT_FOUND' }
-
-  const { spawn } = await import('child_process')
-  const child = spawn(getPythonCommand(), [script, '--date', date, '--port', String(port)], {
-    detached: true,
-    stdio: 'ignore',
-    windowsHide: true,
-    env: pythonProcessEnv(),
+  const { runPythonScriptAt } = await import('../src/services/pythonBridge.js')
+  const result = await runPythonScriptAt(options.script, options.args, {
+    timeoutMs: options.timeout || 120_000,
+    env: options.apiKey ? { [options.apiKeyVariable || 'DEEPSEEK_API_KEY']: options.apiKey } : undefined,
   })
-  let spawnFailed = false
-  child.once('error', () => { spawnFailed = true })
-
-  for (let attempt = 0; attempt < 30; attempt++) {
-    if (spawnFailed || child.exitCode !== null) break
-    const status = await getDailyReaderStatus(port)
-    if (status.running && status.date === date) {
-      child.unref()
-      return { success: true, started: true }
-    }
-    await new Promise(resolve => setTimeout(resolve, 100))
+  if (result.ok) {
+    if (options.cliOptions.json) console.log(JSON.stringify({ success: true, action: options.action }))
+    else if (result.stdout) process.stdout.write(result.stdout.endsWith('\n') ? result.stdout : result.stdout + '\n')
+    return
   }
-
-  if (child.exitCode === null && !child.killed) child.kill()
-  return { success: false, started: false, code: 'DAILY_READER_START_FAILED' }
+  const detail = [result.error, result.stderr.trim()].filter(Boolean).join('\n')
+  if (options.cliOptions.json) {
+    console.log(JSON.stringify({ success: false, code: 'PYTHON_MUTATION_FAILED', action: options.action,
+                                error: safeSubprocessError(new Error(detail)) }))
+  } else {
+    console.error(chalk.red(`\n✗ ${safeSubprocessError(new Error(detail))}`))
+  }
+  process.exit(1)
 }
+
 
 /**
  * 尝试从 WeFlow 桌面版配置中读取已保存的密钥
@@ -311,29 +249,6 @@ function tryReadWeFlowKey(): string | null {
  * CLI 包装的 talker 解析 (wxid / 昵称 / 备注名 / 序号)。
  * 委托给 src/utils/talkerUtils 的核心实现，外加 chalk 友好输出。
  */
-async function resolveTalker(input: string, quiet = false, nonInteractive = false): Promise<string> {
-  try {
-    const result = await resolveTalkerCore(input, { interactive: !nonInteractive })
-    // 显示解析结果（已知格式跳过打印）
-    if (!quiet && !input.startsWith('wxid_') && !input.includes('@chatroom') && !input.includes('@openim')) {
-      const isNum = /^\[?\d+\]?$/.test(input)
-      const sessions = await chatService.listSessions(undefined, 50)
-      const match = sessions.find(s => s.username === result)
-      if (match) {
-        const prefix = isNum ? `序号[${input.replace(/[\[\]]/g, '')}] ` : ''
-        console.log(chalk.gray(`  → ${prefix}${match.displayName} (${match.username})`))
-      }
-    }
-    return result
-  } catch (e: any) {
-    if (quiet) {
-      console.log(JSON.stringify({ success: false, code: 'TALKER_RESOLUTION_FAILED', error: e.message }))
-      process.exit(1)
-    }
-    console.log(chalk.red(`\n❌ ${e.message}\n`))
-    process.exit(1)
-  }
-}
 
 /**
  * 较新微信版本派生模式: 内存中不再有 x'<key><salt>' 文本, 内存扫描匹配不到密钥。
@@ -363,6 +278,11 @@ program
           verifiedAt: WECHAT_VERIFIED.verifiedAt,
         },
       },
+      // **本机平台**能做什么：清单里只写"本包能做什么"是不够的——macOS 上 `dbkey`
+      // 根本不存在、图片解密还没标定，Agent 照着清单调只会撞墙。三类状态分开：
+      // available / unavailable（功能不存在）/ not-calibrated（功能在但未标定）。
+      // 数据源是纯函数 src/services/platformSupport.ts，有平台测试钉住。
+      platform: platformCapabilities(process.platform),
       read: {
         sessions: { cli: 'sessions --json', mcp: 'wechat.list_sessions' },
         messages: { cli: 'messages <talker> --json', mcp: 'wechat.export_messages' },
@@ -759,231 +679,9 @@ program
     console.log(JSON.stringify(data, null, 2))
   })
 
-// ==================== setup（自管 Python venv） ====================
-// Issues 里最大的两类环境噪音（PowerShell 策略 / 商店占位 python 的 9009）里，
-// 后者的根因是"没有能 import sqlcipher3 的 Python"。这条命令一次性解决：
-// 在 ~/.weflow-cli/venv 建 venv 并装 requirements，之后 getPythonCommand() 优先用它。
-program
-  .command('setup')
-  .description('创建自管 Python 虚拟环境 (~/.weflow-cli/venv) 并安装依赖；之后所有 Python 工作流优先用它')
-  .option('--dry-run', '只看计划：venv 位置、用哪个 Python 建、装哪些包（不动任何东西）')
-  .option('--yes', '跳过交互确认（机器执行路径）')
-  .option('--recreate', '删除现有 venv 后重建（默认已存在则复用）')
-  .option('--with-3x', '同时安装 requirements-3x.txt（微信 3.x 旧版密钥提取）')
-  .option('--with-voice', '同时安装 requirements-voice.txt（本机语音转写）')
-  .option('--non-interactive', '禁止交互提问；与 --yes 配合用于脚本')
-  .option('--json', '输出 JSON 格式')
-  .action(async (opts) => {
-    let plan
-    try {
-      plan = await planSetup({ recreate: !!opts.recreate, with3x: !!opts.with3x, withVoice: !!opts.withVoice })
-    } catch (error: any) {
-      if (opts.json) { console.log(JSON.stringify({ success: false, code: 'SETUP_PLAN_FAILED', error: String(error?.message || error).slice(0, 200) })); process.exit(1) }
-      console.error(chalk.red(`✗ 计划失败: ${error?.message || error}`))
-      process.exit(1)
-    }
+registerSetupCommands(program)
 
-    if (opts.dryRun || !opts.yes) {
-      const preview = {
-        success: true,
-        dryRun: true,
-        action: 'setup.venv',
-        venvDir: plan.venvDir,
-        venvExists: existsSync(plan.venvDir),
-        creator: plan.creator,
-        requirementFiles: plan.requirementFiles,
-        packages: plan.packages,
-        substitutions: plan.substitutions,
-        recreate: plan.recreate,
-        createsUnder: plan.createsUnder,
-        network: plan.network,
-        // 密钥/数据库一个都不碰：这条命令只写 ~/.weflow-cli/venv
-        readsLocalData: false,
-      }
-      if (opts.dryRun) {
-        if (opts.json) { console.log(JSON.stringify(preview)); return }
-        console.log(chalk.cyan('\nsetup 计划（--dry-run，不执行）'))
-        console.log(chalk.gray(`  venv: ${plan.venvDir}${existsSync(plan.venvDir) ? '（已存在，默认复用）' : ''}`))
-        console.log(chalk.gray(`  创建者: ${plan.creator ?? '未找到可运行的 Python（先装 Python 3.10+）'}`))
-        console.log(chalk.gray(`  安装: ${plan.packages.join(' ')}`))
-        for (const sub of plan.substitutions) console.log(chalk.gray(`  替换: ${sub}`))
-        console.log(chalk.gray('  网络请求: pip 访问 PyPI；不读聊天数据、不碰密钥\n'))
-        return
-      }
-      if (opts.json) {
-        console.log(JSON.stringify({ ...preview, success: false, dryRun: false, code: 'CONFIRMATION_REQUIRED' }))
-        process.exit(1)
-      }
-      if (process.env.WEFLOW_NON_INTERACTIVE || opts.nonInteractive) {
-        console.error(chalk.red('✗ 非交互模式需要 --yes'))
-        process.exit(1)
-      }
-      const { confirmed } = await inquirer.prompt([{
-        type: 'confirm',
-        name: 'confirmed',
-        message: `将在 ${plan.venvDir} 创建虚拟环境并安装 ${plan.packages.length} 个包（pip 需要访问 PyPI）。继续吗？`,
-        default: false,
-      }])
-      if (!confirmed) {
-        console.log(chalk.gray('已取消'))
-        return
-      }
-    }
-
-    const result = await runSetup(plan, (line) => console.log(chalk.gray(`  ${line}`)))
-    if (opts.json) {
-      console.log(JSON.stringify(result))
-      if (!result.success) process.exit(1)
-      return
-    }
-    console.log(chalk.cyan('\nPython 环境 setup'))
-    for (const step of result.steps) {
-      console.log(`  ${step.ok ? '✓' : '✗'} ${step.name}${step.detail ? chalk.gray(` — ${step.detail}`) : ''}`)
-    }
-    if (result.success) {
-      console.log(chalk.green(`\n完成。之后的 Python 工作流会优先用: ${result.venvPython}`))
-      console.log(chalk.gray('  下一步: weflow-cli check 验证环境，weflow-cli init 初始化本地数据'))
-    } else {
-      console.log(chalk.red(`\n失败（${result.error ?? '见上方步骤'}）。把 --json 输出贴到 issue 里最好排查。`))
-      process.exit(1)
-    }
-  })
-
-// ==================== import（外部 IM 数据导入，D-129） ====================
-// 边界是**文件契约**：读 qchat-cli `qce export --format json` 的产物，归一化落到
-// output/imports/qq/，之后 chat-notes / search-index 就能把 QQ 会话当普通聊天线处理。
-const importCmd = program
-  .command('import')
-  .description('导入外部 IM 的聊天记录（当前支持 qchat-cli 的 JSON 导出），并入本地知识管道')
-
-importCmd
-  .command('qchat <path>')
-  .description('导入 qchat-cli 的 JSON 导出（单文件或目录；按 messageId 去重，重复导入安全）')
-  .option('--dry-run', '只看会导入什么：文件、会话、条数（不写任何东西）')
-  .option('--yes', '确认执行（写本地存储 output/imports/qq/）')
-  .option('--own-id <qq>', '可选：自己的 QQ 号，用来标 isSend（不给则该字段缺省为未知）')
-  .option('--json', '输出 JSON 格式')
-  .action(async (inputPath: string, opts) => {
-    let plan
-    try {
-      plan = planImportQchat(inputPath)
-    } catch (error: any) {
-      if (opts.json) { console.log(JSON.stringify({ success: false, code: 'IMPORT_PLAN_FAILED', error: String(error?.message || error).slice(0, 200) })); process.exit(1) }
-      console.error(chalk.red(`✗ 计划失败: ${error?.message || error}`))
-      process.exit(1)
-    }
-
-    const preview = {
-      success: true,
-      dryRun: true,
-      action: 'import.qchat',
-      input: inputPath,
-      files: plan.files.map(f => ({
-        file: basename(f.file), ok: f.ok,
-        ...(f.reason ? { reason: f.reason } : {}),
-        sessions: f.sessions.map(s => ({ id: s.id, name: s.name, type: s.type, messages: s.messages })),
-      })),
-      sessionsFound: plan.sessionsFound,
-      messagesTotal: plan.messagesTotal,
-      storeRoot: plan.storeRoot,
-      ownIdProvided: Boolean(opts.ownId),
-      readsLocalData: true,
-      writesLocalStore: true,
-      invokesAI: false,
-      network: false,
-    }
-    if (opts.dryRun) {
-      if (opts.json) { console.log(JSON.stringify(preview)); return }
-      console.log(chalk.cyan('\nimport qchat 计划（--dry-run，不执行）'))
-      console.log(chalk.gray(`  存储: ${plan.storeRoot}`))
-      for (const f of plan.files) {
-        if (f.ok) {
-          for (const sess of f.sessions) {
-            console.log(chalk.gray(`  ✓ ${basename(f.file)} → 会话「${sess.name}」（${sess.type}，${sess.messages} 条）`))
-          }
-        } else {
-          console.log(chalk.yellow(`  ✗ ${basename(f.file)} — ${f.reason}`))
-        }
-      }
-      if (opts.ownId) console.log(chalk.gray(`  isSend 判定: 按自己的 QQ 号 ${String(opts.ownId).slice(0, 4)}…`))
-      console.log('')
-      return
-    }
-    if (!opts.yes) {
-      if (opts.json) {
-        console.log(JSON.stringify({ ...preview, success: false, dryRun: false, code: 'CONFIRMATION_REQUIRED' }))
-        process.exit(1)
-      }
-      console.error(chalk.red(`✗ 需要确认：将把 ${plan.messagesTotal} 条消息写入本地存储 ${plan.storeRoot}。加 --yes 执行`))
-      process.exit(1)
-    }
-
-    const result = runImportQchat(inputPath, opts.ownId ? String(opts.ownId) : undefined)
-    if (opts.json) {
-      console.log(JSON.stringify(result))
-      if (!result.success) process.exit(1)
-      return
-    }
-    if (!result.success) {
-      console.error(chalk.red(`✗ 没有可导入的文件（${result.filesSkipped} 个被跳过，原因见 --dry-run）`))
-      process.exit(1)
-    }
-    console.log(chalk.cyan('\n导入完成'))
-    for (const sess of result.sessions) {
-      console.log(chalk.green(`  ✓ 「${sess.name}」共 ${sess.total} 条（新增 ${sess.added}、更新 ${sess.updated}、原样 ${sess.unchanged}）`))
-    }
-    if (result.filesSkipped) console.log(chalk.yellow(`  ⚠ 跳过 ${result.filesSkipped} 个不认识的文件`))
-    console.log(chalk.gray(`  存储: ${result.storeRoot}`))
-    console.log(chalk.gray('  下一步: weflow-cli import list 查看；chat-notes --source qq 产知识卡；search-index --include-imports 进搜索'))
-  })
-
-importCmd
-  .command('list')
-  .description('列出已导入的会话')
-  .option('--json', '输出 JSON 格式')
-  .action((opts) => {
-    const entries = listImports()
-    if (opts.json) { console.log(JSON.stringify({ success: true, sessions: entries })); return }
-    if (!entries.length) {
-      console.log(chalk.gray('\n还没有导入任何会话。先跑 weflow-cli import qchat <qchat 导出文件>'))
-      return
-    }
-    console.log(chalk.cyan(`\n已导入 ${entries.length} 个会话`))
-    for (const e of entries) {
-      const span = e.newestCreateTime
-        ? `${new Date((e.oldestCreateTime ?? 0) * 1000).toLocaleDateString('zh-CN')} ~ ${new Date(e.newestCreateTime * 1000).toLocaleDateString('zh-CN')}`
-        : '（无消息）'
-      console.log(`  「${e.name}」（${e.type}，${e.messages} 条，${span}）`)
-    }
-    console.log('')
-  })
-
-importCmd
-  .command('show <sessionId>')
-  .description('读回一个已导入会话的消息（验证导入）')
-  .option('-n, --limit <n>', '只看最近 N 条（0 = 全部）', '20')
-  .option('--json', '输出 JSON 格式')
-  .action((sessionId: string, opts) => {
-    const limit = Number(opts.limit)
-    if (!Number.isInteger(limit) || limit < 0) {
-      if (opts.json) { console.log(JSON.stringify({ success: false, code: 'INVALID_ARGUMENT', error: 'limit 必须是 ≥ 0 的整数' })); process.exit(1) }
-      console.error(chalk.red('✗ limit 必须是 ≥ 0 的整数'))
-      process.exit(1)
-    }
-    const data = readImportedSession(sessionId, limit)
-    if (!data) {
-      if (opts.json) { console.log(JSON.stringify({ success: false, code: 'IMPORT_SESSION_NOT_FOUND' })); process.exit(1) }
-      console.error(chalk.red(`✗ 没有会话 ${sessionId} 的导入记录`))
-      process.exit(1)
-    }
-    if (opts.json) { console.log(JSON.stringify({ success: true, ...data })); return }
-    console.log(chalk.cyan(`\n「${data.session.name}」共 ${data.messages.length} 条（存储里全部 ${listImports().find(e => e.id === sessionId)?.messages ?? '?'} 条）`))
-    for (const m of data.messages) {
-      const who = m.isSend === undefined ? m.senderName : (m.isSend ? '我' : m.senderName)
-      console.log(chalk.gray(`[${new Date(m.createTime * 1000).toLocaleString('zh-CN')}] ${who}(${m.messageType}): `) + m.parsedContent.slice(0, 80))
-    }
-    console.log('')
-  })
+registerImportqchatCommands(program)
 
 // ==================== init ====================
 program
@@ -993,6 +691,11 @@ program
   .option('--db-dir <path>', '库目录；缺省自动找微信的默认位置')
   .option('--json', '输出机器可读结果')
   .option('--no-sudo', '提权被拒时不自动重试 sudo（不想让本工具提权时用）')
+  // `--write-config` 是**兼容位**：macOS 上内部一直会把 `--write-config` 传给
+  // scripts/macos_capture.py，而文档/issue 里长期写的是 `weflow-cli capture-passphrase`。
+  // 真机（macOS 2026-12-05）上撞到：照文档敲，得到 `error: unknown option '--write-config'`。
+  // 与其让用户怀疑自己，不如把这个拼写接住（它是默认行为，不需要额外开关）。
+  .option('--write-config', '（兼容旧文档）macOS/Linux 上本来就会把口令写回配置，此开关不改变行为')
   .action(async (opts) => {
     if (process.platform !== 'linux' && process.platform !== 'darwin') {
       console.log(chalk.yellow('这条命令用于 Linux / macOS：Windows 的密钥提取由 init 自动完成。'))
@@ -1024,6 +727,7 @@ program
   .command('init')
   .description('自动检测微信数据目录并提取解密密钥')
   .option('-p, --path <path>', '微信数据目录、账号目录或 db_storage 目录')
+  .option('-a, --account <wxid>', '本机有多个微信账号时指定用哪个（目录名或其唯一前缀）')
   .option('--search-drives', '跨本机磁盘按标准微信目录名搜索（耗时较长）')
   .option('--full-scan', '目录名被修改时，使用深度磁盘结构扫描（耗时较长）')
   .option('--refresh', '忽略已有配置并重新初始化')
@@ -1206,8 +910,27 @@ program
         process.exit(1)
       }
 
-      const selectedWxid = wxids[0]
       console.log(chalk.green(`✓ 找到 ${wxids.length} 个账号`))
+      // 多账号时必须**显式**选（issue #23）：目录顺序来自 readdir，取第一个既不稳定也不可解释，
+      // 而这里选错等于把别人的聊天记录当成自己的读。
+      const { pickAccount } = await import('../src/utils/accountSelect.js')
+      const pick = pickAccount(wxids.map((w) => w.wxid), (opts as any).account)
+      if (pick.kind === 'ambiguous') {
+        for (const w of wxids) {
+          const nickname = w.nickname ? ` (${w.nickname})` : ''
+          console.log(redactForReport(`   ${w.wxid}${nickname}`))
+        }
+        console.log(chalk.yellow('\n这台机器上有多个微信账号，请指定要用哪个：'))
+        console.log(chalk.cyan(`  weflow-cli init --account ${wxids[0].wxid}`))
+        console.log(chalk.gray('  （也可以把 --path 直接指向某个账号目录）'))
+        process.exit(1)
+      }
+      if (pick.kind === 'unknown-account') {
+        console.log(chalk.red(`✗ 没有找到账号 ${String((opts as any).account)}`))
+        for (const w of wxids) console.log(redactForReport(`   ${w.wxid}`))
+        process.exit(1)
+      }
+      const selectedWxid = wxids.find((w) => w.wxid === pick.wxid)!
       for (const w of wxids) {
         const marker = w === selectedWxid ? chalk.green(' → ') : '   '
         const nickname = w.nickname ? ` (${w.nickname})` : ''
@@ -1316,7 +1039,7 @@ program
               console.log(chalk.gray('     （sudo 后需修复配置属主: sudo chown -R $(id -u):$(id -g) ~/.weflow-cli）'))
             } else {
               console.log(chalk.gray('  0. 一条命令自动捕获（会等你在微信里退出登录、再重新登录）：'))
-              console.log(chalk.gray('       weflow-cli capture-passphrase --write-config'))
+              console.log(chalk.gray('       weflow-cli capture-passphrase'))
               console.log(chalk.gray('  1. 确保微信已启动并完成登录（登录后才会在内存中缓存密钥）'))
               console.log(chalk.gray('  2. 确保以 root 或 CAP_SYS_PTRACE 运行（sudo setcap cap_sys_ptrace=ep $(which python3)）'))
                 console.log(chalk.gray('  3. 较新微信版本（4.1.12.26+）改用「共享口令 + 每分片派生」，'
@@ -1348,13 +1071,15 @@ program
           process.exit(1)
         }
       } else if (process.platform !== 'win32') {
-        // macOS：自动提取不可用，引导手动提供密钥
-        console.log(chalk.yellow('  ⚠ 当前平台无法自动提取密钥（自动提取支持 Windows/Linux）'))
-        console.log(chalk.gray('\n  macOS 手动配置方式：'))
-        console.log(chalk.gray('  1. 用第三方工具从运行中的微信进程提取密钥（如 wechat-dump-rs）'))
-        console.log(chalk.gray('  2. 或从 Windows 机器上的 WeFlow 配置复制密钥'))
-        console.log(chalk.gray('  3. 写入配置: weflow-cli config set decryptKey <64位密钥>'))
-        console.log(chalk.gray('  4. 数据目录与账号已完成配置，设置密钥后即可使用 sessions/messages 等命令'))
+        // macOS：自动提取走不通（Windows 读进程内存、Linux 读库文件），要用户自己提供密钥。
+        console.log(chalk.yellow('  ⚠ 本平台不走自动提取（Windows 读进程内存；Linux 在建库文件里取）'))
+        console.log(chalk.gray('\n  macOS 获取密钥的三条路（任选其一）：'))
+        console.log(chalk.gray('  1. 用本仓库的命令自己抓：weflow-cli capture-passphrase'))
+        console.log(chalk.gray('     lldb 断在 CCKeyDerivationPBKDF 上取口令；微信带 Hardened Runtime，'))
+        console.log(chalk.gray('     抓之前要在恢复模式临时 csrutil disable，抓完再恢复。'))
+        console.log(chalk.gray('  2. 或从 Windows 机器上的 WeFlow 配置复制 decryptKey'))
+        console.log(chalk.gray('  3. 或手动写入: weflow-cli config set decryptKey <64位密钥>'))
+        console.log(chalk.gray('  数据目录与账号若已自动配好，设置密钥后即可使用 sessions/messages 等命令'))
         process.exit(1)
       } else {
         // hook 只在**登录那一瞬**触发。所以要不要等，取决于微信现在在不在跑：
@@ -1503,7 +1228,37 @@ program
                 console.log(chalk.gray('    密钥未匹配，请运行: weflow-cli sns capture-key'))
               }
             }
-            console.log(chalk.gray('  提示: 可以稍后运行 weflow-cli init 重新扫描'))
+            // 兜底：扫描进程内存。4.x 把每个库的 (key, salt) 留在内存里，
+            // 这条不需要口令、也不需要"数据库被打开"的事件。
+            //
+            // **macOS 上不做这一步**：它要读别的进程内存（task_for_pid），而微信带
+            // Hardened Runtime，未关 SIP 时内核直接拒绝；真机上它只会带来一句
+            // "内存扫描也没命中：未知原因"，把用户引向一个并不存在的按钮。
+            // mac 上要走的是 capture-passphrase（lldb + 临时关 SIP）。
+            if (process.platform === 'darwin') {
+              console.log(chalk.gray('  macOS 上不做进程内存扫描（Hardened Runtime 会拒绝 task_for_pid）。'))
+              console.log(chalk.gray('  要密钥就走: weflow-cli capture-passphrase'))
+            } else {
+              console.log(chalk.gray('  换一种方式：直接扫描进程内存（不注入、不等事件）...'))
+              const scanned = await scanKeysViaMemory(120)
+              const applied = applyScannedKeys(scanned)
+              if (applied > 0) {
+                ntReady = true
+                console.log(chalk.green(`  ✓ 内存扫描成功：${applied} 个库的密钥已配置`))
+                if (scanned.verifiedCount) {
+                  console.log(chalk.gray(`    可解密 ${scanned.verifiedCount}/${scanned.saltTotal} 个库，用时 ${Math.round((scanned.elapsedMs || 0) / 1000)} 秒`))
+                }
+                if (scanned.derivedCount) {
+                  console.log(chalk.gray(`    其中 ${scanned.derivedCount} 个由共享口令派生补全（客户端从未打开过的库不在内存里）`))
+                }
+                if (Array.isArray(scanned.uncovered) && scanned.uncovered.length) {
+                  console.log(chalk.yellow(`    仍未覆盖: ${scanned.uncovered.join('、')}（不影响聊天/联系人/朋友圈读取）`))
+                }
+              } else {
+                console.log(chalk.gray(`  内存扫描也没命中: ${(scanned && scanned.error) || '未知原因'}`))
+                console.log(chalk.gray('  提示: 可以稍后运行 weflow-cli init 重新扫描'))
+              }
+            }
           }
         }
       }
@@ -1799,1290 +1554,18 @@ configCmd
     console.log(chalk.gray('  现在可运行 weflow-cli init 测试首次初始化流程。'))
   })
 
-// ==================== sessions ====================
-program
-  .command('sessions')
-  .description('查看会话列表')
-  .option('-k, --keyword <keyword>', '搜索关键词')
-  .option('-n, --limit <number>', '最大数量', '30')
-  .option('--json', '输出 JSON 格式')
-  .action(async (opts) => {
-    const limit = parseCliInteger(opts.limit, 'limit', 1, 1000, !!opts.json)
-    if (!configService.isConfigured()) {
-      if (opts.json) { console.log(JSON.stringify({ success: false, error: '未完成初始化' })); process.exit(1) }
-      {
-        const { unconfiguredHint } = await import('../src/utils/unconfiguredHint.js')
-        console.log(chalk.red(unconfiguredHint()))
-      }
-      process.exit(1)
-    }
-
-    // 用 `listSessionsDetailed` 而不是 `listSessions`：后者失败时返回 []，调用方分不清
-    // 「读取没成功」和「确实没有会话」。issue #16 的现场就是踩在这上面——报错只在
-    // 日志深处（SQLITE_NOTADB 26），用户看到的是"空"。
-    const detailed = await chatService.listSessionsDetailed(opts.keyword, limit)
-    const sessions = detailed.sessions
-    if (sessions.length === 0) {
-      if (opts.json) {
-        // 失败时不再谎报 success:true —— 这正是 issue #16 建议的那条。
-        console.log(JSON.stringify(detailed.failure
-          ? { success: false, code: 'READ_FAILED', failure: detailed.failure, sessions: [] }
-          : { success: true, sessions: [] }, null, 2))
-        // JSON 模式也要有非 0 退出码：脚本用 `success` 判断是它的事，
-        // 但 shell 层面 `if weflow-cli sessions --json` 同样应当能看出失败。
-        if (detailed.failure) process.exit(1)
-        return
-      }
-      if (detailed.failure) {
-        // 有确切失败原因时，直接说清楚，而不是让用户去猜"是不是没会话"。
-        console.error(chalk.red(`
-✗ ${detailed.failure.message}
-`))
-        console.error(chalk.yellow(`  下一步：${detailed.failure.next}
-`))
-        if (detailed.failure.detail) console.error(chalk.gray(`  原始错误：${detailed.failure.detail}
-`))
-        process.exit(1)
-        return
-      }
-      console.log(chalk.gray('未找到会话'))
-      // "0 条"有两种完全不同的原因：真的没有会话，和**初始化/密钥坏了读不出来**。
-      // 后者以前只显示这一句，用户就去猜"是不是我微信坏了 / 版本太新"（issue #3/#9/#10 的老路：
-      // 同一个根因被描述成三种现象）。给一条能立刻分清的动作，比让他猜有用。
-      console.log(chalk.yellow('\n如果微信里明明有聊天记录，那多半是读取这一步没成功。运行这条看结论：'))
-      console.log(chalk.cyan('  weflow-cli check --report'))
-      console.log(chalk.gray('  它会指出卡在哪一步（Python / sqlcipher3 / 密钥 / 数据目录），那段文字可直接复制给 AI 或贴到 issue。'))
-      return
-    }
-
-    if (opts.json) {
-      console.log(JSON.stringify({ success: true, sessions }, null, 2))
-      return
-    }
-    console.log(chalk.cyan(`会话列表 (${sessions.length} 条):\n`))
-    console.log(chalk.gray('序号  会话ID                昵称            最后消息'))
-    console.log(chalk.gray('─'.repeat(70)))
-
-    for (let i = 0; i < sessions.length; i++) {
-      const s = sessions[i]
-      const num = String(i + 1).padStart(3)
-      const id = (s.username || '').padEnd(20)
-      const name = (s.displayName || '').slice(0, 12).padEnd(12)
-      const summary = (s.summary || '').slice(0, 30)
-      console.log(`${num}  ${id} ${name} ${summary}`)
-    }
-  })
-
-// ==================== messages ====================
-program
-  .command('messages <talker>')
-  .description('查看指定会话的消息 (支持 wxid / 昵称 / 备注 / 序号)')
-  .option('-n, --limit <number>', '最大数量', '50')
-  .option('-o, --offset <number>', '偏移量', '0')
-  .option('-s, --start <timestamp>', '开始时间戳')
-  .option('-e, --end <timestamp>', '结束时间戳')
-  .option('--json', '输出 JSON 格式')
-  .option('--non-interactive', '禁止交互选择；匹配不唯一时返回错误')
-  .action(async (talkerInput: string, opts) => {
-    const limit = parseCliInteger(opts.limit, 'limit', 1, 5000, !!opts.json)
-    const offset = parseCliInteger(opts.offset, 'offset', 0, 1_000_000, !!opts.json)
-    const start = opts.start === undefined ? undefined : parseCliInteger(opts.start, 'start', 0, Number.MAX_SAFE_INTEGER, !!opts.json)
-    const end = opts.end === undefined ? undefined : parseCliInteger(opts.end, 'end', 0, Number.MAX_SAFE_INTEGER, !!opts.json)
-    if (start !== undefined && end !== undefined && start > end) {
-      if (opts.json) console.log(JSON.stringify({ success: false, code: 'INVALID_ARGUMENT', field: 'start', error: 'start 不能晚于 end' }))
-      else console.log(chalk.red('start 不能晚于 end'))
-      process.exit(1)
-    }
-    if (!configService.isConfigured()) {
-      if (opts.json) { console.log(JSON.stringify({ success: false, error: '未完成初始化' })); process.exit(1) }
-      console.log(chalk.red('\n❌ 还没配置'))
-      console.log(chalk.gray('  运行: weflow-cli init\n'))
-      process.exit(1)
-    }
-
-    const talker = await resolveTalker(talkerInput, opts.json, opts.nonInteractive || opts.json)
-
-    const detailed = start !== undefined || end !== undefined
-      ? { messages: (await chatService.getMessagesInRange(talker, limit + offset, start, end)).slice(offset, offset + limit) }
-      : await chatService.getMessagesDetailed(talker, limit, offset)
-    const messages = detailed.messages
-
-    if (messages.length === 0) {
-      // 读失败优先于"没有消息"：这两件事以前都显示"未找到消息"，而前者需要用户去做别的事。
-      if (detailed.failure) {
-        if (opts.json) {
-          console.log(JSON.stringify(
-            { success: false, code: 'READ_FAILED', talker, failure: detailed.failure, messages: [] }, null, 2))
-        } else {
-          console.error(chalk.red(`\n✗ ${detailed.failure.message}\n`))
-          console.error(chalk.yellow(`  下一步：${detailed.failure.next}\n`))
-          if (detailed.failure.detail) console.error(chalk.gray(`  原始错误：${detailed.failure.detail}\n`))
-        }
-        process.exit(1)
-        return
-      }
-      // 拼错的 ID 会被 resolveTalker 原样放行 ⇒ 取不到消息。这里补一句话把两种情况分开，
-      // 但**不改退出码、也不改 success**（"没有消息"不是错误，脚本与 MCP 依赖这一点）。
-      let note = ''
-      if (looksLikeTalkerId(talkerInput)) {
-        const [sessions, contacts] = await Promise.all([
-          chatService.listSessions(talkerInput, 5),
-          chatService.listContacts(talkerInput, 5),
-        ])
-        note = emptyMessagesNote(talkerInput, {
-          sessionUsernames: sessions.map(s => s.username),
-          contactUsernames: contacts.map(c => c.username),
-        })
-      }
-      if (opts.json) {
-        console.log(JSON.stringify({ success: true, talker, messages: [], ...(note ? { note } : {}) }))
-        return
-      }
-      console.log(chalk.gray('未找到消息'))
-      if (note) console.log(chalk.yellow(note))
-      return
-    }
-
-    if (opts.json) {
-      console.log(JSON.stringify({ success: true, talker, messages }, null, 2))
-      return
-    }
-    console.log(chalk.cyan(`消息记录 - ${talker} (${messages.length} 条):\n`))
-
-    for (const m of messages) {
-      const time = new Date(m.createTime * 1000).toLocaleString('zh-CN')
-      const senderName = m.isSend ? chalk.green('我') : chalk.blue((m as any).senderDisplay || m.senderUsername || talker)
-      const content = (m.parsedContent || m.rawContent || '').replace(/\n/g, ' ').slice(0, 80)
-      console.log(chalk.gray(`[${time}]`) + ` ${senderName}: ${content}`)
-    }
-  })
-
-// ==================== sync ====================
-// 增量同步检查点。契约见 docs/SYNC_CONTRACT.md, 边界见 D-029。
-// 不宣称「稳定游标」: D-027 要求它在所有后端支持前不得对外宣称,
-// 这里只做重叠时间窗 + 本地去重。
-const syncCmd = program.command('sync').description('本地消息同步检查点（重叠窗口读取与覆盖报告）')
-
-syncCmd
-  .command('run <talker>')
-  .description('执行一次同步并写入检查点')
-  .option('--since <date>', '起始日期或 ISO 时间（首次运行需要）')
-  .option('--full', '读取全部历史（首次运行需要；耗时可能较长）')
-  .option('--overlap <seconds>', '重叠窗口秒数', '300')
-  .option('-n, --limit <number>', '本次最多读取条数（0=不限）', '0')
-  .option('--dry-run', '仅预览，不读取消息、不写状态')
-  .option('--yes', '确认执行')
-  .option('--json', '输出机器可读结果')
-  .option('--non-interactive', '禁止交互确认')
-  .action(async (talker: string, opts) => {
-    const overlap = parseCliInteger(opts.overlap, 'overlap', 0, 86400, !!opts.json)
-    const limit = parseCliInteger(opts.limit, 'limit', 0, 1_000_000, !!opts.json)
-
-    let since: number | undefined
-    if (opts.since) {
-      try {
-        since = parseLocalDateOrIso(opts.since)
-      } catch (error) {
-        const message = error instanceof DateRangeError ? error.message : '日期格式无效'
-        if (opts.json) { console.log(JSON.stringify({ success: false, code: 'INVALID_DATE', error: message })); process.exit(1) }
-        console.error(chalk.red(`✗ ${message}`))
-        process.exit(1)
-      }
-    }
-    if (opts.full && since !== undefined) {
-      if (opts.json) { console.log(JSON.stringify({ success: false, code: 'INVALID_ARGUMENT', error: '--since 与 --full 不能同时使用' })); process.exit(1) }
-      console.error(chalk.red('✗ --since 与 --full 不能同时使用'))
-      process.exit(1)
-    }
-
-    // Preview deliberately does not resolve the talker: that reads the
-    // database, and a preview must not touch local data (D-025).
-    const prior = (() => {
-      try { return syncStateStore.read(SYNC_SOURCE, talker) } catch { return null }
-    })()
-    const preview = {
-      success: true,
-      dryRun: true,
-      action: 'sync.run',
-      schema: SYNC_SCHEMA,
-      source: SYNC_SOURCE,
-      talkerResolved: false,
-      hasCheckpoint: !!prior,
-      window: {
-        from: since ?? prior?.checkpoint.newestCreateTime ?? null,
-        overlapSeconds: overlap,
-        full: !!opts.full,
-      },
-      estimatedRecords: prior?.recordsRead ?? null,
-      readsLocalChat: true,
-      writesLocalState: true,
-      stableCursor: false,
-    }
-
-    if (opts.dryRun) {
-      if (opts.json) console.log(JSON.stringify(preview))
-      else {
-        console.log(chalk.cyan('\n同步预览'))
-        console.log(chalk.gray(`  范围: ${opts.full ? '全部历史' : since ? new Date(since * 1000).toLocaleString() : '上次检查点'}`))
-        console.log(chalk.gray(`  重叠窗口: ${overlap} 秒`))
-        console.log(chalk.gray('  将读取本地聊天记录并写入同步检查点，不调用 AI。\n'))
-      }
-      return
-    }
-
-    if (!opts.yes) {
-      if (opts.json) {
-        console.log(JSON.stringify({ ...preview, success: false, dryRun: false, code: 'CONFIRMATION_REQUIRED' }))
-        process.exit(1)
-      }
-      if (opts.nonInteractive) {
-        console.error(chalk.red('✗ 非交互模式需要 --yes'))
-        process.exit(1)
-      }
-      const { confirmed } = await inquirer.prompt([{
-        type: 'confirm',
-        name: 'confirmed',
-        message: opts.full
-          ? '将读取该会话的全部历史消息，可能耗时数分钟。继续吗？'
-          : '将读取指定范围内的消息并写入本地同步检查点。继续吗？',
-        default: false,
-      }])
-      if (!confirmed) {
-        console.log(chalk.gray('已取消'))
-        return
-      }
-    }
-
-    if (!configService.isConfigured()) {
-      if (opts.json) { console.log(JSON.stringify({ success: false, code: 'NOT_INITIALIZED', error: '未完成初始化' })); process.exit(1) }
-      console.error(chalk.red('✗ 未完成初始化，请先运行 weflow-cli init'))
-      process.exit(1)
-    }
-
-    let resolvedTalker = ''
-    try {
-      resolvedTalker = await resolveTalkerCore(talker, { interactive: !opts.nonInteractive })
-    } catch {
-      resolvedTalker = ''
-    }
-    if (!resolvedTalker) {
-      if (opts.json) { console.log(JSON.stringify({ success: false, code: 'INVALID_ARGUMENT', error: '未找到该会话' })); process.exit(1) }
-      console.error(chalk.red('✗ 未找到该会话'))
-      process.exit(1)
-    }
-    // A display name is nicety only; the state is keyed by the resolved id.
-    let displayName = resolvedTalker
-    try {
-      const match = (await chatService.listSessions()).find(s => s.username === resolvedTalker)
-      if (match?.displayName && match.displayName !== resolvedTalker) displayName = match.displayName
-    } catch { /* keep the id */ }
-
-    try {
-      const result = await runSync(resolvedTalker, {
-        since, full: !!opts.full, overlapSeconds: overlap, limit,
-        scope: displayName,
-        read: (who, howMany, from) => chatService.getMessagesWithShards(who, howMany, 0, from),
-      })
-      if (opts.json) {
-        console.log(JSON.stringify({
-          success: result.success,
-          ...(result.code ? { code: result.code } : {}),
-          action: result.action,
-          schema: SYNC_SCHEMA,
-          source: SYNC_SOURCE,
-          scope: result.scope,
-          talker: resolvedTalker,
-          window: result.window,
-          recordsRead: result.recordsRead,
-          recordsDeduplicated: result.recordsDeduplicated,
-          recordsReturned: result.recordsReturned,
-          shards: result.shards,
-          coverage: result.coverage,
-          mayHaveMore: result.mayHaveMore,
-          partial: result.partial,
-          warnings: result.warnings,
-          jobId: result.jobId,
-        }))
-        if (!result.success) process.exit(1)
-        return
-      }
-      const mark = result.coverage === 'complete' ? '✓' : result.coverage === 'unverified' ? '!' : '✗'
-      console.log(chalk.green(`\n${mark} 同步完成: ${result.recordsReturned}/${result.recordsRead} 条（去重 ${result.recordsDeduplicated}）`))
-      console.log(chalk.gray(`  覆盖: ${result.coverage}  ·  分片: ${result.shards?.opened ?? '?'} 读 / ${result.shards?.failed ?? 0} 失败`))
-      for (const warning of result.warnings) console.log(chalk.yellow(`  ⚠ ${warning}`))
-      if (result.partial) {
-        console.log(chalk.yellow('  本次为部分完成，未推进成功时间；用 sync status 查看详情。'))
-      }
-      console.log('')
-      if (!result.success) process.exit(1)
-    } catch (error: any) {
-      if (error instanceof SyncRangeRequiredError) {
-        if (opts.json) { console.log(JSON.stringify({ success: false, code: 'SYNC_RANGE_REQUIRED', error: error.message })); process.exit(1) }
-        console.error(chalk.red(`✗ ${error.message}`))
-        process.exit(1)
-      }
-      if (opts.json) { console.log(JSON.stringify({ success: false, code: 'SYNC_FAILED', error: '同步失败' })); process.exit(1) }
-      console.error(chalk.red(`✗ 同步失败: ${error?.message || error}`))
-      process.exit(1)
-    }
-  })
-
-syncCmd
-  .command('status [talker]')
-  .description('查看同步检查点与最近任务')
-  .option('--json', '输出 JSON 格式')
-  .action(async (talker: string | undefined, opts) => {
-    // No database access: this has to work while the database is locked.
-    let states: any[] = []
-    try { states = syncStateStore.list() } catch { states = [] }
-    const lastJob = syncStateStore.recentJobs(1)[0] ?? null
-
-    if (talker) {
-      const match = states.find(s => s.talker === talker || s.scope === talker)
-      if (!match) {
-        if (opts.json) { console.log(JSON.stringify({ success: false, code: 'SYNC_STATE_NOT_FOUND', error: '没有该会话的同步记录' })); process.exit(1) }
-        console.error(chalk.red('✗ 没有该会话的同步记录'))
-        process.exit(1)
-      }
-      if (opts.json) { console.log(JSON.stringify({ success: true, schema: SYNC_SCHEMA, state: match, lastJob })); return }
-      console.log(chalk.cyan(`\n同步记录 — ${match.scope}`))
-      console.log(chalk.gray(`  覆盖: ${match.coveredFrom || '—'} ~ ${match.coveredTo || '—'}`))
-      console.log(chalk.gray(`  可信度: ${match.coverage}  ·  分片 ${match.shardsRead} 读 / ${match.shardsFailed} 失败`))
-      console.log(chalk.gray(`  上次成功: ${match.lastSuccessfulRun || '—'}  ·  上次尝试: ${match.lastAttempt || '—'}\n`))
-      return
-    }
-
-    if (opts.json) {
-      console.log(JSON.stringify({
-        success: true,
-        schema: SYNC_SCHEMA,
-        stableCursor: false,
-        scopes: states.map(s => ({
-          source: s.source, scope: s.scope, talker: s.talker,
-          lastSuccessfulRun: s.lastSuccessfulRun, lastAttempt: s.lastAttempt,
-          coveredFrom: s.coveredFrom, coveredTo: s.coveredTo,
-          recordsRead: s.recordsRead, recordsDeduplicated: s.recordsDeduplicated,
-          coverage: s.coverage, shardsRead: s.shardsRead, shardsFailed: s.shardsFailed,
-          mayHaveMore: s.mayHaveMore, warnings: s.warnings,
-        })),
-        lastJob,
-      }))
-      return
-    }
-    if (!states.length) {
-      console.log(chalk.gray('\n还没有任何同步记录。首次运行: weflow-cli sync run <会话> --since <日期>\n'))
-      return
-    }
-    console.log(chalk.cyan(`\n同步记录 (${states.length} 个会话):\n`))
-    for (const s of states) {
-      const mark = s.coverage === 'complete' ? '✓' : s.coverage === 'unverified' ? '!' : '✗'
-      console.log(`  ${mark} ${s.scope}  ${chalk.gray(`${s.coveredFrom || '—'} ~ ${s.coveredTo || '—'}  分片 ${s.shardsRead}/${s.shardsFailed} 失败`)}`)
-    }
-    console.log('')
-  })
-
-syncCmd
-  .command('verify <talker>')
-  .description('核对检查点与当前数据的边界')
-  .option('--json', '输出 JSON 格式')
-  .action(async (talker: string, opts) => {
-    // Read-only: it writes nothing, so it needs no confirmation - the same
-    // posture as `messages`.
-    if (!configService.isConfigured()) {
-      if (opts.json) { console.log(JSON.stringify({ success: false, code: 'NOT_INITIALIZED', error: '未完成初始化' })); process.exit(1) }
-      console.error(chalk.red('✗ 未完成初始化'))
-      process.exit(1)
-    }
-    let state: any = null
-    try { state = syncStateStore.read(SYNC_SOURCE, talker) } catch { state = null }
-    if (!state) state = syncStateStore.list().find(s => s.scope === talker) ?? null
-    if (!state) {
-      if (opts.json) { console.log(JSON.stringify({ success: false, code: 'SYNC_STATE_NOT_FOUND', error: '没有该会话的同步记录' })); process.exit(1) }
-      console.error(chalk.red('✗ 没有该会话的同步记录'))
-      process.exit(1)
-    }
-
-    const checks: Array<Record<string, unknown>> = [{ name: 'checkpoint-present', ok: true }]
-
-    // Re-read and compare. This is the count summary of §4.4 in the absence
-    // of a local index.
-    const read = await chatService.getMessagesWithShards(state.talker, 0, 0)
-    const fromSeconds = state.coveredFrom ? Math.floor(Date.parse(state.coveredFrom) / 1000) : null
-    const inWindow = fromSeconds === null
-      ? read.messages
-      : read.messages.filter(m => Number(m.createTime) >= fromSeconds)
-    checks.push({ name: 'window-re-readable', ok: inWindow.length > 0, returned: inWindow.length })
-
-    const newest = read.messages.length
-      ? Math.max(...read.messages.map(m => Number(m.createTime) || 0))
-      : null
-    checks.push({
-      name: 'newest-message-present',
-      ok: newest !== null && newest >= (state.checkpoint?.newestCreateTime ?? 0),
-      recorded: state.checkpoint?.newestCreateTime ?? null,
-      observed: newest,
-    })
-
-    if (read.shards) {
-      checks.push({ name: 'shards-readable', ok: read.shards.failed === 0,
-                    scanned: read.shards.scanned, failed: read.shards.failed })
-    } else {
-      // Neither a pass nor a failure: this backend simply cannot say.
-      checks.push({ name: 'shards-readable', ok: true, skipped: true,
-                    reason: 'backend-does-not-report-shards' })
-    }
-
-    const success = checks.every(c => c.ok || c.skipped)
-    if (opts.json) {
-      console.log(JSON.stringify({ success, schema: SYNC_SCHEMA, scope: state.scope, coverage: state.coverage, checks }))
-      if (!success) process.exit(1)
-      return
-    }
-    console.log(chalk.cyan(`\n核对 — ${state.scope}\n`))
-    for (const check of checks) {
-      const mark = check.skipped ? '–' : check.ok ? '✓' : '✗'
-      console.log(`  ${mark} ${check.name}${check.skipped ? chalk.gray(` (跳过: ${check.reason})`) : ''}`)
-    }
-    console.log('')
-    if (!success) process.exit(1)
-  })
-
-// 稳定游标的"路径可见"探针（D-027）。只读、本地、无确认门——与 `check` 同一副姿态：
-// 它是诊断，不是副作用。`stableCursor` 的结论**不会**因为它翻 true；它做的是把
-// "还差什么"逐条摊开给下游（she-love-me、MCP 客户端）看。
-syncCmd
-  .command('cursor-probe')
-  .description('探测当前消息后端离稳定增量游标还差什么（只读，NT 后端带实测采样）')
-  .option('--json', '输出 JSON 格式')
-  .option('--tables-per-shard <n>', '每分片采样的会话表数量（schema 检查始终全量）', '5')
-  .option('--rows-per-table <n>', '每张表两端各采样的行数', '500')
-  .action(async (opts) => {
-    const parseBound = (raw: string, label: string): number | undefined => {
-      const n = Number(raw)
-      if (!Number.isInteger(n) || n < 1 || n > 10_000) {
-        if (opts.json) { console.log(JSON.stringify({ success: false, code: 'INVALID_ARGUMENT', error: `${label} 必须是 1-10000 的整数` })); process.exit(1) }
-        console.error(chalk.red(`✗ ${label} 必须是 1-10000 的整数`))
-        process.exit(1)
-      }
-      return n
-    }
-    let report
-    try {
-      report = await probeCursorReadiness({
-        tablesPerShard: parseBound(opts.tablesPerShard, '--tables-per-shard'),
-        rowsPerTable: parseBound(opts.rowsPerTable, '--rows-per-table'),
-      })
-    } catch (error: any) {
-      if (opts.json) { console.log(JSON.stringify({ success: false, code: 'CURSOR_PROBE_FAILED', error: error?.message || '探测失败' })); process.exit(1) }
-      console.error(chalk.red(`✗ 探测失败: ${error?.message || error}`))
-      process.exit(1)
-    }
-    if (opts.json) { console.log(JSON.stringify(report)); return }
-
-    console.log(chalk.cyan('\n稳定游标探针（结论不变：stableCursor = false，D-027）'))
-    console.log(chalk.gray(`  后端: ${report.backend ?? '（未配置）'} — ${report.backendNote}`))
-    console.log(chalk.gray(`  实测: ${report.probedLive ? `已采样（exhaustive=false）` : '未运行（该后端无实测探针或未初始化）'}`))
-    for (const c of report.criteria) {
-      const mark = c.met === null ? '?' : c.met ? '✓' : '✗'
-      console.log(`  ${mark} ${c.id}`)
-      console.log(chalk.gray(`      ${c.detail}`))
-    }
-    if (report.sample) {
-      const sm = report.sample
-      console.log(chalk.gray(`  采样: ${sm.rowsSampled} 行 / ${sm.tablesSampled} 表（共 ${sm.tablesTotal} 表，每表两端各 ${sm.rowsPerTable} 行）`))
-    }
-    console.log('')
-  })
-
-// ==================== ledger（资金流水：红包/转账，读 general.db） ====================
-// 2026-10-26 NT 普查产物（docs/NT_DATABASES.md）。如实边界写在脚本头：红包表无
-// 时间/金额列（在消息正文里，按 messageServerId 溯源是后续工作）；状态枚举语义
-// 未逐值验证，原样输出不翻译。本地只读、不联网。
-program
-  .command('ledger')
-  .description('资金流水：红包与转账（读 general.db；本地只读）')
-  .option('--talker <contact>', '只看某个会话（id 或备注/昵称子串）')
-  .option('--days <n>', '只看最近 N 天（按转账时间；红包无时间列不受此限）')
-  .option('--json', '输出 JSON 格式')
-  .action(async (opts) => {
-    const { execFile } = await import('child_process')
-    const { promisify } = await import('util')
-    const execFileAsync = promisify(execFile)
-    const script = join(resolvePackageRoot(), 'scripts', 'wechat_ledger.py')
-    const args = [script, '--json']
-    if (opts.days !== undefined) {
-      const days = parseCliInteger(opts.days, 'days', 1, 36_500, opts.json)
-      args.push('--days', String(days))
-    }
-    try {
-      const { stdout } = await execFileAsync(getPythonCommand(), args, {
-        timeout: 120_000, maxBuffer: 10 * 1024 * 1024,
-        // D-020：会话标识走环境变量，不进 argv
-        env: createPythonProcessEnv(opts.talker ? { WEFLOW_TALKER: String(opts.talker) } : {}),
-      })
-      const payload = JSON.parse(stdout.slice(stdout.indexOf('{')))
-      if (opts.json) { console.log(JSON.stringify(payload)); if (!payload.success) process.exit(1); return }
-      if (!payload.success) { console.error(chalk.red(`✗ ${payload.error}`)); process.exit(1) }
-      console.log(chalk.cyan(`
-资金流水：红包 ${payload.redEnvelopes} 笔、转账 ${payload.transfers} 笔`))
-      console.log(chalk.gray('  （红包无时间/金额列——在消息正文里，按 messageServerId 看先后；状态枚举原样，语义未验证）'))
-      for (const r of payload.rows.slice(0, 40)) {
-        const when = r.time ? new Date(r.time * 1000).toLocaleString('zh-CN', { hour12: false }) : '（无时间列）'
-        const extra = r.kind === '红包'
-          ? `status=${r.hbStatus}/${r.receiveStatus}`
-          : `对方=${r.counterpartyDisplay || r.counterparty || '?'}${r.invalidTime ? ` invalid=${r.invalidTime}` : ''}`
-        console.log(`  [${when}] ${r.kind} · ${r.sessionDisplay} · ${r.direction} · ${extra}`)
-      }
-      if (payload.rows.length > 40) console.log(chalk.gray(`  …共 ${payload.rows.length} 行（--json 看全表）`))
-      console.log('')
-    } catch (e: any) {
-      if (opts.json) { console.log(JSON.stringify({ success: false, code: 'LEDGER_FAILED', error: safeSubprocessError(e) })); process.exit(1) }
-      console.error(chalk.red(`✗ ${safeSubprocessError(e)}`))
-      process.exit(1)
-    }
-  })
-
-// ==================== cache（数据库缓存管理） ====================
-// 2026-10-27：解密数据库缓存（首次全量导出明文，后续查询无解密开销）。
-// 环境变量控制：WEFLOW_CACHE_ENABLED=1 开启，未设置或其他值则关闭（默认关闭）。
-// 安全警告：缓存目录包含完全明文的数据库，仅在本地开发环境使用。
-const cacheProgram = program
-  .command('cache')
-  .description('数据库缓存管理（环境变量 WEFLOW_CACHE_ENABLED=1 开启）')
-
-cacheProgram
-  .command('status')
-  .description('查看缓存状态')
-  .option('--json', '输出 JSON 格式')
-  .action(async (opts) => {
-    const { execFile } = await import('child_process')
-    const { promisify } = await import('util')
-    const execFileAsync = promisify(execFile)
-    const script = join(resolvePackageRoot(), 'scripts', 'manage_cache.py')
-    try {
-      const { stdout } = await execFileAsync(getPythonCommand(), [script, 'status', ...(opts.json ? ['--json'] : [])], {
-        timeout: 30_000, maxBuffer: 1024 * 1024,
-        env: createPythonProcessEnv(),
-      })
-      if (opts.json) {
-        const result = JSON.parse(stdout)
-        console.log(JSON.stringify(result))
-      } else {
-        console.log(stdout.trim())
-      }
-    } catch (e: any) {
-      if (opts.json) {
-        console.log(JSON.stringify({ success: false, error: safeSubprocessError(e) }))
-        process.exit(1)
-      }
-      console.error(chalk.red(`✗ ${safeSubprocessError(e)}`))
-      process.exit(1)
-    }
-  })
-
-cacheProgram
-  .command('enable')
-  .description('开启缓存（显示安全警告与环境变量设置方法）')
-  .action(async () => {
-    console.log(chalk.yellow(`
-⚠️  数据库缓存安全警告
-
-开启缓存后，解密后的聊天记录会以明文形式存储在：
-  %TEMP%\\weflow-cli-cache\\databases\\
-  
-任何能读取该目录的进程都能看到聊天内容。
-
-建议：
-  ✅ 仅在本地开发环境使用
-  ❌ 不要把缓存目录同步到云盘（OneDrive / iCloud 等）
-  🔒 定期清理缓存（weflow-cli cache clear）
-  🔒 离开电脑时锁屏
-
-开启方法（设置环境变量）：
-
-  PowerShell:
-    $env:WEFLOW_CACHE_ENABLED = '1'
-    
-  CMD:
-    set WEFLOW_CACHE_ENABLED=1
-    
-  持久化（Windows 系统环境变量）：
-    setx WEFLOW_CACHE_ENABLED 1
-    
-验证：
-    weflow-cli cache status
-`))
-  })
-
-cacheProgram
-  .command('disable')
-  .description('关闭缓存（显示环境变量清理方法）')
-  .action(async () => {
-    console.log(chalk.cyan(`
-关闭缓存（清除环境变量）：
-
-  PowerShell（当前会话）:
-    $env:WEFLOW_CACHE_ENABLED = ''
-    
-  CMD（当前会话）:
-    set WEFLOW_CACHE_ENABLED=
-    
-  持久化（Windows 系统环境变量）：
-    reg delete HKCU\\Environment /v WEFLOW_CACHE_ENABLED /f
-    
-验证：
-    weflow-cli cache status
-
-注意：关闭后不会自动删除已有缓存，需要手动清理：
-    weflow-cli cache clear
-`))
-  })
-
-cacheProgram
-  .command('clear')
-  .description('清空所有缓存')
-  .option('--json', '输出 JSON 格式')
-  .action(async (opts) => {
-    const { execFile } = await import('child_process')
-    const { promisify } = await import('util')
-    const execFileAsync = promisify(execFile)
-    const script = join(resolvePackageRoot(), 'scripts', 'manage_cache.py')
-    try {
-      const { stdout } = await execFileAsync(getPythonCommand(), [script, 'clear', ...(opts.json ? ['--json'] : [])], {
-        timeout: 30_000, maxBuffer: 1024 * 1024,
-        env: createPythonProcessEnv(),
-      })
-      if (opts.json) {
-        const result = JSON.parse(stdout)
-        console.log(JSON.stringify(result))
-      } else {
-        console.log(stdout.trim())
-      }
-    } catch (e: any) {
-      if (opts.json) {
-        console.log(JSON.stringify({ success: false, error: safeSubprocessError(e) }))
-        process.exit(1)
-      }
-      console.error(chalk.red(`✗ ${safeSubprocessError(e)}`))
-      process.exit(1)
-    }
-  })
-
-cacheProgram
-  .command('list')
-  .description('列出所有缓存文件')
-  .option('--json', '输出 JSON 格式')
-  .action(async (opts) => {
-    const { execFile } = await import('child_process')
-    const { promisify } = await import('util')
-    const execFileAsync = promisify(execFile)
-    const script = join(resolvePackageRoot(), 'scripts', 'manage_cache.py')
-    try {
-      const { stdout } = await execFileAsync(getPythonCommand(), [script, 'list', ...(opts.json ? ['--json'] : [])], {
-        timeout: 30_000, maxBuffer: 1024 * 1024,
-        env: createPythonProcessEnv(),
-      })
-      console.log(stdout.trim())
-    } catch (e: any) {
-      if (opts.json) {
-        console.log(JSON.stringify({ success: false, error: safeSubprocessError(e) }))
-        process.exit(1)
-      }
-      console.error(chalk.red(`✗ ${safeSubprocessError(e)}`))
-      process.exit(1)
-    }
-  })
-
-cacheProgram
-  .command('prune <days>')
-  .description('删除超过指定天数未访问的缓存')
-  .option('--json', '输出 JSON 格式')
-  .action(async (days: string, opts) => {
-    const daysNum = parseCliInteger(days, 'days', 1, 36_500, opts.json)
-    const { execFile } = await import('child_process')
-    const { promisify } = await import('util')
-    const execFileAsync = promisify(execFile)
-    const script = join(resolvePackageRoot(), 'scripts', 'manage_cache.py')
-    try {
-      const { stdout } = await execFileAsync(getPythonCommand(), [script, 'prune', String(daysNum), ...(opts.json ? ['--json'] : [])], {
-        timeout: 30_000, maxBuffer: 1024 * 1024,
-        env: createPythonProcessEnv(),
-      })
-      if (opts.json) {
-        const result = JSON.parse(stdout)
-        console.log(JSON.stringify(result))
-      } else {
-        console.log(stdout.trim())
-      }
-    } catch (e: any) {
-      if (opts.json) {
-        console.log(JSON.stringify({ success: false, error: safeSubprocessError(e) }))
-        process.exit(1)
-      }
-      console.error(chalk.red(`✗ ${safeSubprocessError(e)}`))
-      process.exit(1)
-    }
-  })
-
-// ==================== avatar（联系人头像，读 head_image.db） ====================
-// 2026-10-26 NT 数据库普查的直接产物（docs/NT_DATABASES.md）：头像本体内嵌在
-// head_image.db 里（JPEG/PNG 完整字节，按 username 键控，一人多行=变更历史），
-// 比文件缓存可靠（清理不丢）。本地只读、不联网。
-program
-  .command('avatar [contact]')
-  .description('导出联系人头像（读 head_image.db；--list 看谁有头像，--all 批量导出最新头像）')
-  .option('--list', '只列出有头像的 username 与头像数')
-  .option('--all', '导出所有 username 的最新头像到 --out 目录')
-  .option('--out <path>', '输出文件（单联系人）或目录（--all），默认 output/avatars/')
-  .option('--json', '输出 JSON 格式')
-  .action(async (contact: string | undefined, opts) => {
-    if (!contact && !opts.list && !opts.all) {
-      if (opts.json) { console.log(JSON.stringify({ success: false, code: 'INVALID_ARGUMENT', error: '要给联系人，或用 --list / --all' })); process.exit(1) }
-      console.error(chalk.red('✗ 要给联系人，或用 --list / --all'))
-      process.exit(1)
-    }
-    if (contact && (opts.list || opts.all)) {
-      if (opts.json) { console.log(JSON.stringify({ success: false, code: 'INVALID_ARGUMENT', error: '联系人与 --list/--all 互斥' })); process.exit(1) }
-      console.error(chalk.red('✗ 联系人与 --list/--all 互斥'))
-      process.exit(1)
-    }
-    const { execFile } = await import('child_process')
-    const { promisify } = await import('util')
-    const execFileAsync = promisify(execFile)
-    const script = join(resolvePackageRoot(), 'scripts', 'wechat_avatar.py')
-    const args = [script, ...(opts.list ? ['--list'] : opts.all ? ['--all'] : []), '--json']
-    // D-020：联系人标识走环境变量，不进 argv；输出路径同理（脚本 --out 缺省读它）
-    const env = {
-      ...(contact ? { WEFLOW_TALKER: String(contact) } : {}),
-      ...(opts.out ? { WEFLOW_AVATAR_OUT: String(opts.out) } : {}),
-    }
-    try {
-      const { stdout } = await execFileAsync(getPythonCommand(), args, {
-        timeout: 120_000, maxBuffer: 10 * 1024 * 1024,
-        env: createPythonProcessEnv(env),
-      })
-      const payload = JSON.parse(stdout.slice(stdout.indexOf('{')))
-      if (opts.json) { console.log(JSON.stringify(payload)); if (!payload.success) process.exit(1); return }
-      if (!payload.success) { console.error(chalk.red(`✗ ${payload.error}`)); process.exit(1) }
-      if (payload.action === 'avatar.export') {
-        console.log(chalk.green(`✓ 已导出「${payload.username}」的最新头像（${payload.bytes} 字节，历史 ${payload.historyCount} 张）→ ${payload.out}`))
-      } else if (payload.action === 'avatar.export-all') {
-        console.log(chalk.green(`✓ 已导出 ${payload.written} 个最新头像 → ${payload.dir}`))
-      } else {
-        console.log(payload.error || `共 ${payload.users?.length ?? '?'} 个 username 有头像（用 --json 看全表）`)
-      }
-    } catch (e: any) {
-      if (opts.json) { console.log(JSON.stringify({ success: false, code: 'AVATAR_FAILED', error: safeSubprocessError(e) })); process.exit(1) }
-      console.error(chalk.red(`✗ ${safeSubprocessError(e)}`))
-      process.exit(1)
-    }
-  })
-
-// ==================== extras（NT 库里其余那些还没人读过的东西） ====================
-// 2026-10-27 普查的第二个产物（docs/NT_DATABASES.md）：`avatar`/`media`/`ledger` 之后
-// 还剩 general/session/emoticon/solitaire/bizchat 没人读。
-//
-// 三条取舍写在这里，因为它们看起来都像"该帮忙翻译一下"：
-//   · 未验证的枚举**原样给数字**，结果里带 `unverifiedEnums`。`SessionTable.type`
-//     在本机是常量 0（710/710），拿它当分类维度会得到"全中/全空"两种假象。
-//   · 空表**如实报 0**。`chatbot_message.db` 四张表全 0 行、`revoke` 的 revokemessage
-//     0 行——"有表无记录"不等于"没这个功能"。
-//   · `emoticon.db` 的 `aes_key` **解不开**图片（带正对照验证过），所以只给元数据。
-const EXTRAS_KINDS = ['overview', 'search-history', 'sessions', 'emoticons', 'fmessages',
-  'solitaire', 'biz-subscribe', 'revoke', 'bizchat', 'all'] as const
-
-program
-  .command('extras [kind]')
-  .description('NT 库里其余那些还没人读过的东西（general/session/emoticon/solitaire/bizchat；本地只读、不联网）')
-  .option('--db <path>', 'message_0.db 路径（默认取配置 ntDbPath）')
-  .option('--unread', 'sessions 额外带上未读明细（本机 2.6 万行）')
-  .option('--json', '输出 JSON 格式')
-  .action(async (kind: string | undefined, opts) => {
-    const kindsList = EXTRAS_KINDS.join('、')
-    if (!kind) {
-      if (opts.json) { console.log(JSON.stringify({ success: false, code: 'INVALID_ARGUMENT', error: `要给一个 kind：${kindsList}` })); process.exit(1) }
-      console.error(chalk.red(`✗ 要给一个 kind：${kindsList}`))
-      console.error(chalk.gray('  例：weflow-cli extras search-history'))
-      process.exit(1)
-    }
-    if (!(EXTRAS_KINDS as readonly string[]).includes(kind)) {
-      if (opts.json) { console.log(JSON.stringify({ success: false, code: 'INVALID_ARGUMENT', field: 'kind', error: `kind 必须是 ${kindsList}` })); process.exit(1) }
-      console.error(chalk.red(`✗ kind 必须是 ${kindsList}`))
-      process.exit(1)
-    }
-    const { execFile } = await import('child_process')
-    const { promisify } = await import('util')
-    const execFileAsync = promisify(execFile)
-    const script = join(resolvePackageRoot(), 'scripts', 'wechat_extras.py')
-    const args = [script, kind, ...(opts.unread ? ['--unread'] : [])]
-    try {
-      const { stdout } = await execFileAsync(getPythonCommand(), args, {
-        timeout: 180_000, maxBuffer: 64 * 1024 * 1024,
-        // 库路径走环境变量（D-020 的规矩：不给 argv）
-        env: createPythonProcessEnv(opts.db ? { WEFLOW_EXTRAS_DB: String(opts.db) } : {}),
-      })
-      const payload = JSON.parse(stdout.slice(stdout.indexOf('{')))
-      if (opts.json) { console.log(JSON.stringify(payload)); if (!payload.success) process.exit(1); return }
-      if (!payload.success && !Object.keys(payload.results || {}).length) {
-        console.error(chalk.red(`✗ ${Object.values(payload.errors || {}).join('；') || '读取失败'}`))
-        process.exit(1)
-      }
-      for (const [name, data] of Object.entries<any>(payload.results || {})) {
-        printExtrasBlock(name, data)
-      }
-      for (const [name, error] of Object.entries<any>(payload.errors || {})) {
-        console.error(chalk.yellow(`⚠ ${name}: ${error}`))
-      }
-    } catch (e: any) {
-      if (opts.json) { console.log(JSON.stringify({ success: false, code: 'EXTRAS_FAILED', error: safeSubprocessError(e) })); process.exit(1) }
-      console.error(chalk.red(`✗ ${safeSubprocessError(e)}`))
-      process.exit(1)
-    }
-  })
-
-/** `extras` 的人类可读摘要。JSON 才是完整数据，这里只给"有多少、长什么样"。 */
-function printExtrasBlock(name: string, data: any): void {
-  console.log(chalk.cyan(`\n=== ${name} ===`))
-  if (data.db) console.log(chalk.gray(`  ${data.db} · ${data.dbPath}`))
-  const counts = data.counts
-  if (counts) {
-    console.log('  ' + Object.entries(counts).map(([k, v]) => `${k}=${v}`).join('  '))
-  }
-  if (name === 'overview') {
-    for (const lib of data.libraries || []) {
-      if (!lib.exists) { console.log(chalk.gray(`  ${lib.db.padEnd(16)} 不存在`)); continue }
-      const empty = (lib.tables || []).filter((t: any) => !t.rows).map((t: any) => t.name)
-      const unread = (lib.tables || []).filter((t: any) => t.rows === null).length
-      console.log(`  ${lib.db.padEnd(16)} tables=${String((lib.tables || []).length).padEnd(3)}`
-        + ` 空表=${empty.length}${unread ? ` 读不出=${unread}` : ''}`)
-    }
-    console.log(chalk.gray(`  共 ${data.tableCount} 张表，其中 ${data.nonEmptyTableCount} 张有数据`))
-  } else if (name === 'search-history') {
-    for (const row of (data.rows || []).slice(0, 12)) {
-      const when = row.time ? new Date(row.time * 1000).toLocaleString('zh-CN', { hour12: false }) : '?'
-      const scene = row.scene === undefined ? '' : chalk.gray(` scene=${row.scene}`)
-      console.log(`  [${when}] ${row.source.padEnd(13)} ${row.keyword || row.username || ''}${scene}`)
-    }
-    console.log(chalk.gray(`  ${data.note || ''}`))
-  } else if (name === 'sessions') {
-    for (const row of (data.sessions || []).slice(0, 10)) {
-      const when = row.lastTimestamp ? new Date(row.lastTimestamp * 1000).toLocaleString('zh-CN', { hour12: false }) : '?'
-      const badge = row.unreadCount ? chalk.yellow(`未读${row.unreadCount}`) : chalk.gray('已读')
-      const hidden = row.isHidden ? chalk.gray(' [隐藏]') : ''
-      console.log(`  [${when}] ${badge} ${row.username}${hidden}  ${row.summary || ''}`.slice(0, 120))
-    }
-    if ((data.deleted || []).length) {
-      console.log(chalk.gray('  删过的会话（只剩这张表有痕迹）：'))
-      for (const row of data.deleted) {
-        const when = row.deleteTime ? new Date(row.deleteTime * 1000).toLocaleString('zh-CN', { hour12: false }) : '?'
-        console.log(chalk.gray(`    [${when}] ${row.username}`))
-      }
-    }
-    if (data.unreadJoin) {
-      console.log(chalk.gray(`  未读明细：${data.unreadJoin.resolved} 条解出会话、`
-        + `${data.unreadJoin.unresolved} 条解不到`))
-    }
-    console.log(chalk.gray(`  ${data.note || ''}`))
-  } else if (name === 'emoticons') {
-    for (const pkg of (data.packages || []).slice(0, 8)) {
-      console.log(`  表情包 ${pkg.name || pkg.packageId}  作者=${pkg.author || '?'}`)
-    }
-    for (const item of (data.custom || []).slice(0, 6)) {
-      console.log(`  自定义 ${item.md5.slice(0, 10)}…  ${item.caption || ''}`)
-    }
-    if (data.notDecryptable) {
-      console.log(chalk.yellow(`  ⚠ ${data.notDecryptable.what} 拿不到：${data.notDecryptable.why}`))
-    }
-  } else if (name === 'fmessages') {
-    for (const row of (data.rows || []).slice(0, 10)) {
-      const when = row.time ? new Date(row.time * 1000).toLocaleString('zh-CN', { hour12: false }) : '?'
-      console.log(`  [${when}] ${row.isSender ? '我发' : '收到'} ${row.username}  ${row.content || ''}`)
-    }
-  } else if (name === 'solitaire') {
-    for (const g of (data.groups || [])) {
-      console.log(`  ${g.session || g.sessionMd5 + '（未解出会话）'}  `
-        + `主体=${g.main.length} 有效=${g.valid.length} 折叠=${g.folded.length}`)
-    }
-    console.log(chalk.gray(`  ${data.note || ''}`))
-  } else if (name === 'revoke') {
-    for (const row of (data.revokedBatches || []).slice(0, 10)) {
-      const when = row.msgCreateTime ? new Date(row.msgCreateTime * 1000).toLocaleString('zh-CN', { hour12: false }) : '?'
-      console.log(`  批量撤回 [${when}] ${row.session}`)
-    }
-    console.log(chalk.gray(`  ${data.note || ''}`))
-  } else if (name === 'biz-subscribe') {
-    if (data.joins) {
-      console.log(chalk.gray(`  订阅 ∩ 小程序资料卡：${data.joins.subscribedWithMiniProgramCard} 有卡、`
-        + `${data.joins.subscribedWithoutCard} 无卡；另 ${data.joins.miniProgrammingNotSubscribed} 个有卡未订阅`))
-    }
-    for (const w of (data.miniPrograms || []).filter((x: any) => x.name).slice(0, 10)) {
-      console.log(`  ${w.name}  ${chalk.gray(w.englishId || '')}  ${(w.description || '').slice(0, 24)}`)
-    }
-    console.log(chalk.gray(`  ${data.note || ''}`))
-  } else if (name === 'bizchat') {
-    // counts 已经打过了，没有更细的摘要可给
-  }
-  if (data.readErrors) {
-    for (const err of data.readErrors) {
-      console.error(chalk.yellow(`  ⚠ 读失败 ${err.what}：${err.error}`))
-    }
-  }
-  if (data.unverifiedEnums) {
-    console.log(chalk.gray('  未验证的枚举（原样给数字）：'
-      + Object.entries(data.unverifiedEnums).map(([k, v]) => `${k}（${v}）`).join('；')))
-  }
-}
-
-// ==================== contacts ====================
-// contact-schema：读 contact.db 里**群**的 ext_buffer（本地只读：不联网、不调模型）
-//
-// 只解**实测验证过**的那几个字段（成员 userName/displayName/status/inviter + `#5`）；
-// `#5` 曾经叫"附加参与者 id"，实测是**成员 status 位 11 置位的那批 id**（本机 77/77 集合相等），
-// 所以输出改用 `statusBit11Ids`、不再说"额外参与者"（见 D-070）。
-// 顶层 `#3`/`#4` 的语义在本机被三次证伪（不是成员 id / 房间 id / 消息侧 id），所以脚本把它们
-// 原样放进 `unrecognized`，**不猜名字** —— 拿猜出来的名字写逻辑，就是拿不确定当事实。
-// 结构笔记见 `docs/CONTACT_DB_SCHEMA.md`，取舍见 D-067 / D-068 / D-070。
-//
-// `--contacts`（2026-10-07 加）：同一个命令改读**联系人**的 `contact.extra_buffer`，输出这一轮验证的
-// 三个字段 —— `#5` 国家/地区码（ISO 3166-1 alpha-2）、`#13` = 该行 `biz_info.type`、`#41` = 资料最近更新时间。
-// `#4`/`#9` 已定性为"账号自身资料文本的汇集"，是**内容**不是字段名，**故意不打印**（见 D-088）。
-program
-  .command('contact-schema')
-  .description('读 contact.db 的 ext_buffer：默认读群（成员 + #5）；--contacts 读联系人（#5 地区码 / #13 服务类型 / #41 更新时间）—— 只解已验证字段，未识别的原样标注（本地、只读）')
-  .option('-n, --limit <n>', '最多看几个（群 / 联系人）', '20')
-  .option('--room <which>', '只看某个（群 / 联系人 的 username 或 id）')
-  .option('--contacts', '改读联系人的 extra_buffer，而不是群')
-  .option('--json', '输出机器可读结果')
-  .action(async (opts) => {
-    const { execFile } = await import('child_process')
-    const { promisify } = await import('util')
-    const execFileAsync = promisify(execFile)
-    const script = join(resolvePackageRoot(), 'scripts', 'contact_schema.py')
-    const limit = parseCliInteger(opts.limit, 'limit', 1, 100000, !!opts.json)
-    const args = [script, '--limit', String(limit),
-                  ...(opts.room ? ['--room', opts.room] : []),
-                  ...(opts.contacts ? ['--contacts'] : []),
-                  ...(opts.json ? ['--json'] : [])]
-    try {
-      const { stdout, stderr } = await execFileAsync(getPythonCommand(), args, {
-        timeout: 300_000, maxBuffer: 64 * 1024 * 1024, env: pythonProcessEnv(),
-      })
-      process.stdout.write(stdout)
-      if (stderr && !opts.json) process.stderr.write(stderr)
-    } catch (error) {
-      if (opts.json) {
-        console.log(JSON.stringify({ success: false, code: 'CONTACT_SCHEMA_FAILED', action: 'contact-schema', error: safeSubprocessError(error) }))
-      } else {
-        console.error(chalk.red(`\n✗ ${safeSubprocessError(error)}`))
-      }
-      process.exit(1)
-    }
-  })
-
-program
-  .command('contacts')
-  .description('查看联系人列表')
-  .option('-k, --keyword <keyword>', '搜索关键词 (自动扩大搜索范围)')
-  .option('-n, --limit <number>', '最大数量', '500')
-  .option('--json', '输出 JSON 格式')
-  .action(async (opts) => {
-    const limit = parseCliInteger(opts.limit, 'limit', 1, 5000, !!opts.json)
-    if (!configService.isConfigured()) {
-      if (opts.json) { console.log(JSON.stringify({ success: false, error: '未完成初始化' })); process.exit(1) }
-      {
-        const { unconfiguredHint } = await import('../src/utils/unconfiguredHint.js')
-        console.log(chalk.red(unconfiguredHint()))
-      }
-      process.exit(1)
-    }
-
-    const contacts = await chatService.listContacts(opts.keyword, limit)
-    if (contacts.length === 0) {
-      if (opts.json) { console.log(JSON.stringify({ success: true, contacts: [] })); return }
-      console.log(chalk.gray('未找到联系人'))
-      return
-    }
-
-    if (opts.json) {
-      console.log(JSON.stringify({ success: true, contacts }, null, 2))
-      return
-    }
-    console.log(chalk.cyan(`联系人列表 (${contacts.length} 条):\n`))
-    console.log(chalk.gray('序号  用户ID                昵称/备注'))
-    console.log(chalk.gray('─'.repeat(60)))
-
-    for (let i = 0; i < contacts.length; i++) {
-      const c = contacts[i]
-      const num = String(i + 1).padStart(3)
-      const id = (c.username || '').padEnd(20)
-      const name = c.remark || c.displayName || c.nickname || ''
-      console.log(`${num}  ${id} ${name}`)
-    }
-  })
-
-// ==================== export ====================
-/** Python 脚本失败时的可读信息：优先用脚本自己给的 error，别再套一层 stdout。 */
-function pythonFailureMessage(e: any, fallback: string): string {
-  const stdout = String(e?.stdout ?? '')
-  const lines = stdout.split(String.fromCharCode(10)).filter((x) => x.trim())
-  const line = lines.length ? lines[lines.length - 1] : ''
-  if (line) {
-    try {
-      const parsed = JSON.parse(line)
-      if (parsed && typeof parsed.error === 'string' && parsed.error) return parsed.error
-    } catch {
-      // 不是 JSON 就退回通用格式化
-    }
-  }
-  return safeSubprocessError(e, fallback)
-}
-
-/** 一次导出：媒体抽取 + 格式分派 + 可选打包。批量与单条都走它，规则只有一份。 */
-async function runOneExport(
-  talker: string,
-  format: string,
-  opts: any,
-  limit: number,
-  from: number | undefined,
-  to: number | undefined,
-): Promise<{ result: any; media?: ExportResult; zip: { path: string; entries: number; encrypted: boolean } | null; error?: string }> {
-  const { execFile } = await import('child_process')
-  const { promisify } = await import('util')
-
-  let mediaResult: ExportResult | undefined
-  if (opts.media && (format === 'json' || format === 'txt' || format === 'excel')) {
-    const media = await exportService.extractMedia(talker, opts.output, !!opts.json, { fullImages: opts.fullImages === true }, limit, opts.date || '')
-    if (!media.success) {
-      return { result: media, zip: null, error: media.error || '媒体抽取失败' }
-    }
-    mediaResult = media
-  } else if (opts.media && format === 'html' && !opts.json) {
-    // HTML 的用法是"单文件可分享"，不写文档本体。静默忽略开关会让人以为它生效了。
-    console.error(chalk.gray('  提示：HTML 导出不含文档本体（单文件分享的用法），--media 对它不生效；'))
-    console.error(chalk.gray('        要连文档一起导出请用 md，或 json|txt|excel --media。'))
-  }
-
-  let result: any
-  switch (format) {
-    case 'json':
-      result = await exportService.exportJson(talker, opts.output, limit, from, to, opts.contract)
-      break
-    case 'txt':
-      result = await exportService.exportTxt(talker, opts.output, limit, from, to)
-      break
-    case 'html':
-      result = await exportService.exportHtml(talker, opts.output, limit, opts.date || '', from, to, !!opts.json, { fullImages: opts.fullImages === true, transcribe: opts.transcribe === true })
-      break
-    case 'md':
-      result = await exportService.exportMarkdown(talker, opts.output, limit, opts.date || '', from, to, !!opts.json, { fullImages: opts.fullImages === true })
-      break
-    case 'excel':
-      result = await exportService.exportExcel(talker, opts.output, limit, from, to)
-      break
-    default:
-      return { result: { success: false, error: `不支持的格式: ${format}` }, zip: null, error: 'INVALID_FORMAT' }
-  }
-
-  let zip: { path: string; entries: number; encrypted: boolean } | null = null
-  if (opts.zip && result?.success) {
-    // 只打包本次产物：导出文件 + 同名的 _assets 目录 + 媒体报告。
-    // 绝不打整个输出目录——那会把以前导出的别的会话一起带进去。
-    const outDir = join(opts.output)
-    const base = (result.path ? result.path.replace(/\\/g, '/').split('/').pop() ?? '' : '').replace(/\.[^.]+$/, '')
-    const includes: string[] = []
-    if (result.path && existsSync(result.path)) includes.push(result.path)
-    for (const cand of [join(outDir, `${base}_assets`), join(outDir, `${base}_media.json`)]) {
-      if (existsSync(cand)) includes.push(cand)
-    }
-    if (includes.length === 0) return { result, zip: null, error: '没有可打包的产物' }
-    const zipPath = join(outDir, `${base}.zip`)
-    const argv = [join(resolvePackageRoot(), 'scripts', 'archive_zip.py'), '--out', zipPath]
-    for (const inc of includes) argv.push('--src', inc)
-    if (opts.password) argv.push('--password', String(opts.password))
-    try {
-      const { stdout } = await promisify(execFile)(getPythonCommand(), argv, {
-        timeout: 300_000, maxBuffer: 4 * 1024 * 1024, env: createPythonProcessEnv({}),
-      })
-      const line = stdout.trim().split(/\r?\n/).filter(Boolean).pop() ?? '{}'
-      const parsed = JSON.parse(line)
-      if (!parsed.success) throw new Error(parsed.error || '打包失败')
-      zip = { path: parsed.path, entries: parsed.entries, encrypted: parsed.encrypted }
-    } catch (e: any) {
-      return { result, zip: null, error: safeSubprocessError(e, '打包失败') }
-    }
-  }
-  return { result, media: mediaResult, zip }
-}
-
-program
-  .command('export <talker> <format>')
-  .description('导出聊天记录 (支持 wxid / 昵称 / 备注 / 序号)')
-  .option('-o, --output <dir>', '输出目录', './output')
-  .option('-n, --limit <number>', '最大数量（0=全量导出）', '0')
-  .option('-d, --date <YYYY-MM-DD>', '仅导出指定日期的消息（本地时间）')
-  .option('--from <date>', '起始日期或 ISO 时间')
-  .option('--to <date>', '结束日期或 ISO 时间')
-  .option('--contract <name>', 'JSON 数据契约：raw 或 weflow-v1', 'raw')
-  .option('--json', '输出机器可读的导出结果，不改变导出文件格式')
-  .option('--non-interactive', '禁止交互选择；匹配不唯一时返回错误')
-  .option('--full-images', '使用原图而非微信缓存缩略图（更清晰，但导出慢数倍）')
-  .option('--transcribe', '把未缓存的语音就地转写（云端 ASR，音频会出网；不加则只读缓存，未转写的显示 [语音 N″]）')
-  .option('--media', 'json/txt/excel 导出时一并抽出图片与文档（落盘到 <输出>/<会话>_assets，并在导出物里给出相对路径）')
-  .option('--zip', '导出完成后打成一个 ZIP（只含本次产物，不含输出目录里其它会话）')
-  .option('--password <pw>', '与 --zip 一起用：WinZip AES-256 加密（需要 Python 包 pyzipper）')
-  .action(async (talkerInput: string, format: string, opts) => {
-    const validFormats = ['json', 'txt', 'html', 'md', 'excel']
-    if (!validFormats.includes(format)) {
-      if (opts.json) console.log(JSON.stringify({ success: false, code: 'INVALID_FORMAT', error: '导出格式无效', supported: validFormats }))
-      else {
-        console.log(chalk.red(`无效格式: ${format}`))
-        console.log(chalk.gray(`可用: ${validFormats.join(', ')}`))
-      }
-      process.exit(1)
-    }
-    const limit = parseCliInteger(opts.limit, 'limit', 0, 1_000_000, !!opts.json)
-    if (!configService.isConfigured()) {
-      if (opts.json) console.log(JSON.stringify({ success: false, code: 'NOT_INITIALIZED', error: '未完成初始化' }))
-      else {
-        console.log(chalk.red('\n❌ 还没配置'))
-        console.log(chalk.gray('  运行: weflow-cli init\n'))
-      }
-      process.exit(1)
-    }
-
-    const talker = await resolveTalker(talkerInput, !!opts.json, opts.nonInteractive || opts.json)
-
-    if (!opts.json) console.log(chalk.cyan(`正在导出 ${talker} 的聊天记录 (${format})...\n`))
-
-    let result
-    let from: number | undefined
-    let to: number | undefined
-    try {
-      const range = resolveExportDateRange({
-        date: opts.date,
-        from: opts.from,
-        to: opts.to,
-        preserveDateForRichHtml: format === 'html',
-      })
-      from = range.from
-      to = range.to
-    } catch (error) {
-      const dateError = error instanceof DateRangeError ? error : new DateRangeError('INVALID_DATE', '导出日期无效')
-      if (opts.json) console.log(JSON.stringify({ success: false, code: dateError.code, error: dateError.message }))
-      else console.log(chalk.red(dateError.message))
-      process.exit(1)
-    }
-    if (!['raw', 'weflow-v1'].includes(opts.contract)) {
-      if (opts.json) console.log(JSON.stringify({ success: false, code: 'INVALID_CONTRACT', error: '数据契约无效', supported: ['raw', 'weflow-v1'] }))
-      else {
-        console.log(chalk.red(`不支持的数据契约: ${opts.contract}`))
-        console.log(chalk.gray('可用: raw, weflow-v1'))
-      }
-      process.exit(1)
-    }
-    // 图片要靠 Python 那条路匹配（缓存缩略图、资源 md5、原图那档）。`--media` 就是"先抽一次"，
-    // 抽完 json/txt/excel 各自消费同一份清单 —— 匹配只跑一遍，也不会在 TS 里重写一遍。
-    // 抽取那一步的媒体摘要留在这里：`--media` 的调用者（机器调用）应当能从结果里直接读到
-    // "各状态多少条、报告叫什么"，而不必去翻 Python 的 stdout。
-    let extracted: ExportResult | undefined
-    let zipInfo: { path: string; entries: number; encrypted: boolean } | null = null
-    const one = await runOneExport(talker, format, opts, limit, from, to)
-    result = one.result
-    extracted = one.media ?? undefined
-    zipInfo = one.zip
-    if (one.error && !one.result?.success) {
-      if (opts.json) console.log(JSON.stringify({ success: false, code: 'EXPORT_FAILED', error: one.error }))
-      else console.log(chalk.red(`✗ ${one.error}`))
-      process.exit(1)
-    }
-
-    if (result?.success) {
-      if (opts.json) console.log(JSON.stringify({
-        success: true,
-        format,
-        contract: format === 'json' ? opts.contract : null,
-        path: result.path,
-        count: result.count ?? null,
-        // 媒体摘要：html/md 那条由导出自己产出（Python 的 media_json_summary），
-        // json/txt/excel 的 `--media` 则由上面那次抽取产出 —— 两条都是同一份词汇。
-        media: result.media ?? extracted?.media ?? null,
-        ...(zipInfo ? { zip: zipInfo } : {}),
-      }, null, 2))
-      else {
-        console.log(chalk.green(`✓ 导出成功: ${result.path}`))
-        if (zipInfo) {
-          console.log(chalk.green(`✓ 已打包: ${zipInfo.path}（${zipInfo.entries} 个条目${zipInfo.encrypted ? '，AES-256 加密' : ''}）`))
-        }
-      }
-    } else {
-      if (opts.json) console.log(JSON.stringify({ success: false, code: 'EXPORT_FAILED', error: result?.error || '导出失败' }))
-      else console.log(chalk.red(`✗ 导出失败: ${result?.error}`))
-      process.exit(1)
-    }
-  })
-
-/**
- * 批量导出用的会话解析：**绝不 `process.exit`**。
- *
- * `resolveTalker` 在失败/歧义时直接退出进程——单条命令里合理，批量里会让整批
- * 死在一个拼错的名字上。这里返回 `{ok, talker, error}`，由调用方决定怎么记。
- */
-async function resolveTalkerQuiet(raw: string): Promise<{ ok: boolean; talker?: string; error?: string }> {
-  // 直接复用核心解析器：它**抛异常**而不是退出进程，语义（序号/昵称/备注/wxid）
-  // 因此与单条 export 完全一致，不会出现"单条能导、批量导不了"。
-  const text = String(raw || '').trim()
-  if (!text) return { ok: false, error: '空的会话名' }
-  try {
-    const talker = await resolveTalkerCore(text, { interactive: false })
-    return { ok: true, talker }
-  } catch (e: any) {
-    const msg = String(e?.message ?? e)
-    return { ok: false, error: msg.length > 120 ? msg.slice(0, 120) : msg }
-  }
-}
-
-// ==================== emoji（表情包）====================
-const emojiCmd = program
-  .command('emoji')
-  .description('表情包：按专辑导出表情本体，以及收藏表情')
-
-emojiCmd
-  .command('export')
-  .description('导出表情包专辑与收藏表情（需管理员终端：seed 要扫进程内存）')
-  .option('-o, --output <dir>', '输出目录', './output/emoji')
-  .option('--json', '输出 JSON 格式')
-  .action(async (opts) => {
-    const { execFile: execFileAsync } = await import('child_process')
-    const { promisify: promisifyFn } = await import('util')
-    try {
-      const { stdout } = await promisifyFn(execFileAsync)(
-        getPythonCommand(),
-        [join(resolvePackageRoot(), 'scripts', 'emoji_export.py'), '--out', opts.output],
-        { timeout: 900_000, maxBuffer: 8 * 1024 * 1024, env: createPythonProcessEnv({}) },
-      )
-      const line = stdout.trim().split(/\r?\n/).filter(Boolean).pop() ?? '{}'
-      const r = JSON.parse(line)
-      if (opts.json) {
-        console.log(JSON.stringify(r, null, 2))
-        if (!r.success) process.exit(1)
-        return
-      }
-      if (!r.success) {
-        if (opts.json) console.log(JSON.stringify({ success: false, code: 'EMOJI_EXPORT_FAILED', error: r.error || '导出失败' }))
-        console.log(chalk.red(`✗ ${r.error || '导出失败'}`))
-        process.exit(1)
-      }
-      console.log(chalk.green(`✓ 表情已导出: ${r.path}`))
-      console.log(chalk.gray(`  收藏 ${r.favourites} 个 ｜ 专辑 ${r.packs} 个`))
-      if (r.notes) console.log(chalk.gray(`  ${r.notes} 条说明写在 manifest.json 里`))
-      console.log(chalk.gray('  打开 index.html 可离线浏览'))
-    } catch (e: any) {
-      const msg = pythonFailureMessage(e, '表情导出失败')
-      if (opts.json) console.log(JSON.stringify({ success: false, code: 'EMOJI_EXPORT_FAILED', error: msg }))
-      else console.log(chalk.red(`✗ ${msg}`))
-      process.exit(1)
-    }
-  })
+registerSessionsCommands(program)
+
+registerCacheCommands(program)
+registerLedgerCommands(program)
+registerAvatarCommands(program)
+registerSyncCommands(program)
+registerContactsCommands(program)
+registerExtrasCommands(program)
+registerMessagesCommands(program)
+
+registerEmojiCommands(program)
+registerExportCommands(program)
 
 // ==================== export-batch（批量导出）====================
 program
@@ -3331,6 +1814,89 @@ program
     console.log(chalk.yellow(`  ${result.localInference ? '使用本地模型，聊天正文未离开本机' : '已使用云端模型，请确认隐私模式和授权范围'}`))
   })
 
+// ---- 内存扫描（不注入 DLL、不等数据库打开事件）----
+// 4.x 的连接是常驻的：点开聊天/朋友圈不会再 open 一次，等事件的路径在"没重启过客户端"时
+// 永远等不到（实测 180 秒 1451 次轮询为空）。所以凡是"取密钥"，都先试这条。
+async function scanKeysViaMemory(budgetSec = 120): Promise<any | null> {
+  const { execFile: execFileAsync } = await import('child_process')
+  const { promisify: promisifyFn } = await import('util')
+  const scriptPath = join(resolvePackageRoot(), 'scripts', 'dbkey_scan.py')
+  const argv = [scriptPath, '--json', '--time-budget', String(budgetSec)]
+  // 显式把库目录传过去。脚本自己从配置推的路径曾只认 wxid_* 前缀 + 默认布局，
+  // 自定义微信号 / 自定义数据目录上直接推空、exit 1 —— init 那 4.66 秒里
+  // "内存扫描"根本没跑（issue #9/#13 第二轮）。这里用 init 已写好的 dbPath+wxid。
+  const cfgDbPath = configService.get('dbPath')
+  const cfgWxid = configService.get('wxid')
+  let storageArg = ''
+  if (cfgDbPath && cfgWxid) {
+    const p = join(cfgDbPath, cfgWxid, 'db_storage')
+    if (existsSync(p)) storageArg = p
+  }
+  if (!storageArg && cfgDbPath) storageArg = cfgDbPath
+  if (storageArg) argv.push('--db-storage', storageArg)
+  const lastJson = (stdout: unknown): any | null => {
+    const lines = String(stdout ?? '').split(String.fromCharCode(10)).filter((x) => x.trim())
+    try { return JSON.parse(lines.length ? lines[lines.length - 1] : '{}') } catch { return null }
+  }
+  try {
+    const { stdout } = await promisifyFn(execFileAsync)(getPythonCommand(), argv, {
+      timeout: (budgetSec + 60) * 1000,
+      maxBuffer: 8 * 1024 * 1024,
+      env: createPythonProcessEnv({}),
+    })
+    return lastJson(stdout)
+  } catch (e: any) {
+    // 失败不能吞成 null：脚本 exit 1 时 stdout 里仍有结构化 error（找不到 db_storage /
+    // 没有 Weixin.exe / 没有候选通过校验）。吞掉它，用户看到的就只有"未知原因"，
+    // 与真实原因（往往是路径没推对，不是密钥不在内存里）完全对不上。
+    const parsed = lastJson(e?.stdout)
+    if (parsed && typeof parsed === 'object') return { ok: false, ...parsed }
+    return { ok: false, error: pythonFailureMessage(e, '内存扫描失败') }
+  }
+}
+
+/** 把扫描结果落进配置：dbKeyMap + ntKey/ntSalt + ntDbPath/contactDbPath（空值才写）。 */
+function applyScannedKeys(r: any): number {
+  if (!r || !r.ok || !r.keys) return 0
+  const count = Object.keys(r.keys).length
+  if (count === 0) return 0
+  // 合并而不是覆盖：多账号的库各自一套 salt，同一个 dbKeyMap 能装下所有账号；
+  // 覆盖会让"刚扫过 A、又扫 B"时把 A 的密钥抹掉（切回 A 就得重扫）。
+  configService.set('dbKeyMap', JSON.stringify(mergeKeyMap(configService.get('dbKeyMap'), r.keys)))
+  if (r.primary && !configService.get('ntKey') && !configService.get('ntSalt')) {
+    configService.set('ntSalt', String(r.primary.salt))
+    configService.set('ntKey', String(r.primary.key))
+  }
+  const dbPath = configService.get('dbPath')
+  const wxid = configService.get('wxid')
+  if (dbPath && wxid) {
+    if (!configService.get('ntDbPath')) {
+      const msg0 = join(dbPath, wxid, 'db_storage', 'message', 'message_0.db')
+      if (existsSync(msg0)) configService.set('ntDbPath', msg0)
+    }
+    if (!configService.get('contactDbPath')) {
+      const contact = join(dbPath, wxid, 'db_storage', 'contact', 'contact.db')
+      if (existsSync(contact)) configService.set('contactDbPath', contact)
+    }
+  }
+  // 联系人库走的是 contactKey/contactSalt 这条独立路径，**不查 dbKeyMap**：
+  // 少了这两个字段，contacts 与 sessions 的昵称会静默退回成 wxid/群 id。
+  if (!configService.get('contactKey') || !configService.get('contactSalt')) {
+    const contactPath = configService.get('contactDbPath')
+    if (contactPath && existsSync(contactPath)) {
+      try {
+        const salt = readFileSync(contactPath).subarray(0, 16).toString('hex')
+        const key = (r.keys as Record<string, string>)[salt]
+        if (key) {
+          configService.set('contactSalt', salt)
+          configService.set('contactKey', key)
+        }
+      } catch { /* 读不到库头就交给后面的命令自己报 */ }
+    }
+  }
+  return count
+}
+
 // ==================== dbkey ====================
 program
   .command('dbkey')
@@ -3341,9 +1907,84 @@ program
   .option('--scan', '改用内存扫描取密钥（不注入 DLL、不需要数据库打开事件）')
   .option('--save', '与 --scan 一起用：把「盐 → 密钥」写进配置（dbKeyMap），读库时优先使用')
   .option('--time-budget <sec>', '--scan 的扫描时间上限（秒）', '120')
+  .option('--scan-macos', 'macOS 专用：按 salt 反推异或掩码定位密钥 blob（4.x，含 4.2.1）')
   .option('--yes', '确认启动人工密钥捕获流程')
   .option('--json', '输出机器可读预览；实际捕获必须在交互终端执行')
   .action(async (opts) => {
+    // 平台门：判定抽在 `src/utils/dbkeyPlatform.ts`（纯函数，可测），这里只负责输出。
+    // 真机 macOS Ventura 实测：没有这道门时 `dbkey` 会**挂住不出声**（子进程起不来 + 交互确认
+    // 等 stdin，而 stdout 被管道化时提示还不渲染），用户只会以为 CLI 卡死。
+    // `--dry-run` 只做预览，不碰任何平台专属东西，所以照旧允许。
+    const { dbkeyUnsupportedReason } = await import('../src/utils/dbkeyPlatform.js')
+    // macOS 走的是「找异或掩码保护的 blob」这条路（不需要注入、不等开库事件），
+    // 所以 --scan-macos 在 darwin 上是**支持**的；其余组合仍按平台门挡住。
+    const macScan = !!(opts as any).scanMacos
+    const dbkeyBlocked = opts.dryRun ? null
+      : macScan
+        ? (process.platform === 'darwin' ? null
+          : 'dbkey --scan-macos 只在 macOS 上可用（其它平台用 --scan）')
+        : dbkeyUnsupportedReason(process.platform, !!opts.scan)
+    if (dbkeyBlocked) {
+      if (opts.json) {
+        console.log(JSON.stringify({
+          success: false, code: 'PLATFORM_UNSUPPORTED', command: 'dbkey', error: dbkeyBlocked,
+        }))
+      } else {
+        console.log(chalk.yellow('⚠ 这条命令在当前平台上不可用。'))
+        console.log(chalk.gray(`  ${dbkeyBlocked}`))
+        console.log(chalk.gray('  也可以先跑 `weflow-cli check --report` 看当前卡在哪一步。'))
+      }
+      process.exit(1)
+    }
+    if (macScan) {
+      // macOS：找"被 32 字节掩码保护"的密钥 blob。判据与 Linux/Windows 一致（首页 HMAC）。
+      const { execFile: execFileAsync } = await import('child_process')
+      const { promisify: promisifyFn } = await import('util')
+      const argv = [join(resolvePackageRoot(), 'scripts', 'macos_dbkey_scan.py'), '--json']
+      try {
+        const { stdout } = await promisifyFn(execFileAsync)('python3', argv, {
+          timeout: 1_800_000, maxBuffer: 16 * 1024 * 1024,
+        })
+        const line = String(stdout).trim().split(String.fromCharCode(10)).filter((x) => x.trim()).pop() || '{}'
+        const r = JSON.parse(line)
+        if (!r.ok) {
+          const msg = r.error || '扫描未命中'
+          if (opts.json) console.log(JSON.stringify({ success: false, code: 'DBKEY_SCAN_FAILED', error: msg }))
+          else console.log(chalk.red(`✗ ${msg}`))
+          process.exit(1)
+        }
+        if (opts.save && r.keys) {
+          const { mergeKeyMap: mergeKeys } = await import('../src/utils/keyMapMerge.js')
+          configService.set('dbKeyMap', JSON.stringify(mergeKeys(configService.get('dbKeyMap'), r.keys)))
+          // 老读库路径（nt_*）只认 ntKey/ntSalt 这一对：把种子库（message_0.db）的
+          // 盐与密钥也补上，这样 `sessions` 不必等下一次改造就能直接读。
+          try {
+            const { readFileSync } = await import('fs')
+            const seedPath = String(r.seed || '')
+            if (seedPath) {
+              const salt = readFileSync(seedPath).subarray(0, 16).toString('hex')
+              const key = r.keys[salt]
+              if (key) {
+                configService.set('ntKey', key)
+                configService.set('ntSalt', salt)
+              }
+            }
+          } catch { /* 补不上也不影响 dbKeyMap */ }
+        }
+        if (opts.json) {
+          console.log(JSON.stringify({ success: true, ...r }, null, 2))
+          return
+        }
+        console.log(chalk.green(`✓ 拿到 ${r.count} 个库的密钥（共 ${r.dbTotal} 个库）`))
+        if (opts.save) console.log(chalk.gray('  已写入 dbKeyMap；接着跑 `weflow-cli sessions`'))
+        return
+      } catch (e: any) {
+        const msg = pythonFailureMessage(e, 'macOS 密钥扫描失败')
+        if (opts.json) console.log(JSON.stringify({ success: false, code: 'DBKEY_SCAN_FAILED', error: msg }))
+        else console.log(chalk.red(`✗ ${msg}`))
+        process.exit(1)
+      }
+    }
     if (opts.scan) {
       // 内存扫描：不注入 DLL、不等数据库打开事件。微信 4.x 连接常驻，等事件的路径
       // 在"没重启过客户端"时永远等不到（实测 180 秒 1451 次轮询为空）。
@@ -3359,7 +2000,10 @@ program
         const line = parts.length ? parts[parts.length - 1] : '{}'
         const r = JSON.parse(line)
         if (opts.json) {
-          if (opts.save && r.ok && r.keys) configService.set('dbKeyMap', JSON.stringify(r.keys))
+          if (opts.save && r.ok && r.keys) {
+            const { mergeKeyMap: mergeKeys2 } = await import('../src/utils/keyMapMerge.js')
+            configService.set('dbKeyMap', JSON.stringify(mergeKeys2(configService.get('dbKeyMap'), r.keys)))
+          }
           console.log(JSON.stringify(r, null, 2))
           if (!r.ok) process.exit(1)
           return
@@ -3370,19 +2014,16 @@ program
           process.exit(1)
         }
         if (opts.save && r.keys && typeof r.keys === 'object') {
-          // 只存 {盐: 密钥}，读库时 derive_database_key 按 salt 精确命中；不命中就退回 passphrase
-          configService.set('dbKeyMap', JSON.stringify(r.keys))
-          console.log(chalk.gray(`  已写入配置 dbKeyMap（${Object.keys(r.keys).length} 个库的密钥，lock: 加密）`))
-          // NT 分支要求 ntKey/ntSalt 存在才走；全新机器上它们通常是空的。
-          // 用 message_0.db 那一组补位（已有值不覆盖），各分片的真实密钥仍由 dbKeyMap 提供。
-          if (r.primary && !configService.get('ntKey') && !configService.get('ntSalt')) {
-            configService.set('ntSalt', String(r.primary.salt))
-            configService.set('ntKey', String(r.primary.key))
-            console.log(chalk.gray('  已用 message_0.db 的密钥补上 ntKey/ntSalt（原来为空）'))
+          const applied = applyScannedKeys(r)
+          console.log(chalk.gray(`  已写入配置 ${applied} 个库的密钥（dbKeyMap，lock: 加密）`))
+          if (configService.get('contactKey')) {
+            console.log(chalk.gray('  已补上联系人库密钥（原来为空）'))
           }
         }
         console.log(chalk.green(`✓ 扫描到密钥（${r.path}）`))
         console.log(chalk.gray(`  可解密 ${r.verifiedCount}/${r.saltTotal} 个库 ｜ 扫描 ${r.scannedMb} MB ｜ 候选 ${r.candidates} 个 ｜ ${r.elapsedMs} ms`))
+        if (r.derivedCount) console.log(chalk.gray(`  其中 ${r.derivedCount} 个由共享口令派生补全（客户端从未打开过的库不在内存里）`))
+        if (Array.isArray(r.uncovered) && r.uncovered.length) console.log(chalk.yellow(`  仍未覆盖: ${r.uncovered.join('、')}`))
         console.log(chalk.gray(`  首个验证库: ${r.verifiedAgainst} ｜ key ${r.keyMasked || '（已隐藏）'}`))
         return
       } catch (e: any) {
@@ -3495,361 +2136,12 @@ program
     }
   })
 
-// ==================== scan ====================
-program
-  .command('scan')
-  .description('扫描微信数据目录中的账号')
-  .option('-p, --path <path>', '数据目录路径')
-  .option('--json', '输出机器可读摘要，不返回路径、账号标识或昵称')
-  .action(async (opts) => {
-    const path = opts.path || configService.get('dbPath') || dbPathService.getDefaultPath()
-    const wxids = dbPathService.scanWxidCandidates(path)
-    if (opts.json) {
-      console.log(JSON.stringify({ success: wxids.length > 0, accountCount: wxids.length }))
-      return
-    }
-    console.log(chalk.cyan(`扫描目录: ${path}\n`))
-    if (wxids.length === 0) {
-      console.log(chalk.gray('未找到账号'))
-      return
-    }
+registerScanCommands(program)
 
-    console.log(chalk.cyan(`找到 ${wxids.length} 个账号:\n`))
-    for (const w of wxids) {
-      const time = new Date(w.modifiedTime).toLocaleString('zh-CN')
-      const nickname = w.nickname ? ` (${w.nickname})` : ''
-      console.log(`  ${w.wxid}${nickname}  ${chalk.gray(time)}`)
-    }
-  })
+registerLogoutWechatCommands(program)
+registerLoginWechatCommands(program)
 
-// ==================== login-wechat ====================
-program
-  .command('login-wechat')
-  .description('微信扫码登录，获取消息收发权限')
-  .option('--base-url <url>', 'ilink 服务地址')
-  .option('--dry-run', '仅预览，不请求二维码或修改登录状态')
-  .option('--yes', '确认启动人工扫码登录流程')
-  .option('--json', '输出机器可读预览；实际登录必须在交互终端执行')
-  .action(async (opts) => {
-    const token = configService.get('wechatOcToken')
-    const preview = {
-      success: true,
-      dryRun: true,
-      action: 'wechat-channel.login',
-      interactiveRequired: true,
-      replacesExistingSession: !!token,
-    }
-    if (opts.dryRun) {
-      if (opts.json) console.log(JSON.stringify(preview))
-      else console.log(chalk.cyan(`登录预览：需要人工扫码${token ? '，成功后将替换现有消息通道登录' : ''}`))
-      return
-    }
-    if (opts.json) {
-      console.log(JSON.stringify({ ...preview, success: false, dryRun: false, code: 'INTERACTIVE_REQUIRED' }))
-      process.exit(1)
-    }
-    if (!opts.yes) {
-      // stdin 不是终端时（管道、计划任务、会话里的 `!` 前缀执行）inquirer 会抛 ExitPromptError——
-      // 屏幕上是一条堆栈而不是一句话。这里把它变成解释：扫码登录必须在真实终端里跑。
-      // 与守护进程那条 `--yes` 是同一类毛病：交互确认被塞进一个没人能回答的 stdin。
-      let confirmed = false
-      try {
-        const answer = await inquirer.prompt([{
-          type: 'confirm',
-          name: 'confirmed',
-          message: token ? '已有登录状态，确认启动重新登录吗？' : '确认启动人工扫码登录吗？',
-          default: false,
-        }])
-        confirmed = !!answer.confirmed
-      } catch (error: any) {
-        if (error?.name === 'ExitPromptError' || /force closed the prompt/.test(String(error?.message))) {
-          console.log(chalk.yellow('当前环境没有可交互的终端。扫码登录必须在真实终端窗口里执行，'))
-          console.log(chalk.yellow('或者加 --yes 跳过这个确认（扫码那一步仍然要人来做）。'))
-          process.exit(1)
-        }
-        throw error
-      }
-      if (!confirmed) {
-        console.log(chalk.gray(token ? '保持当前登录状态' : '已取消'))
-        return
-      }
-    }
-
-    console.log(chalk.cyan('正在获取登录二维码...\n'))
-    const service = new WechatMessageService({ baseUrl: opts.baseUrl })
-
-    try {
-      const { qrcodeContent } = await service.startLogin()
-      console.log(chalk.green('请用微信扫描以下二维码:\n'))
-
-      // Print QR in terminal
-      try {
-        const QRCode = (await import('qrcode-terminal')).default
-        QRCode.generate(qrcodeContent, { small: true })
-      } catch {
-        console.log(chalk.yellow('(终端二维码显示失败，请安装: npm install qrcode-terminal)'))
-      }
-
-      console.log(chalk.cyan('\n等待扫码 (约2分钟有效)...'))
-      const session = await service.waitForLogin()
-
-      if (session.status === 'confirmed') {
-        console.log(chalk.green('\n✓ 登录成功!'))
-        console.log(chalk.gray('  消息通道登录状态已安全保存'))
-        // 助手的白名单为空时**拒绝所有人**：登录完对着自己的机器人说话，什么都不会回来。
-        // 所以这里必须说清"下一步该干什么"。
-        // 只打在人看的这条路上——`--json` 那条路照旧不返回账号标识。
-        console.log('')
-        console.log(chalk.cyan('  助手默认拒绝所有人（白名单为空）。'))
-        // 这里**不**替用户写白名单：登录响应给的是 ilink_user_id，而白名单要的是入站消息里
-        // 那个 from_user_id（文档里写成 <@im.wechat ID>），两者是不是同一个值**没有被验证过**
-        // ——猜错的后果是"白名单非空、看着配好了、却仍然拒你"。真值在第一条被拒的消息里，
-        // 所以让它自己现形（见 assistant log 的 [首次配置] 那行）。
-        console.log(chalk.gray('  启用方式：先 assistant start，从你的微信给机器人发一条消息，'))
-        console.log(chalk.gray('  日志里会出现一行 ' + chalk.cyan('[首次配置]')
-          + chalk.gray(' 带着你自己的发送者 ID 和该执行的命令。')))
-        console.log(chalk.gray('  只想先看它「本来会怎么答」而不改行为：')
-          + chalk.cyan('weflow-cli config set assistantFastRoute log'))
-      } else {
-        console.log(chalk.red(`\n✗ 登录失败: ${session.error || '超时'}`))
-      }
-    } catch (e: any) {
-      console.log(chalk.red(`\n✗ 登录失败: ${e.message}`))
-    }
-  })
-
-// ==================== logout-wechat ====================
-program
-  .command('logout-wechat')
-  .description('退出微信消息通道登录')
-  .option('--dry-run', '仅预览，不清除登录状态')
-  .option('--yes', '确认退出并清除消息通道状态')
-  .option('--json', '输出机器可读结果')
-  .action(async (opts) => {
-    const loggedIn = !!configService.get('wechatOcToken')
-    const preview = {
-      success: true,
-      dryRun: true,
-      action: 'wechat-channel.logout',
-      loggedIn,
-      clearsContextTokens: true,
-    }
-    if (opts.dryRun) {
-      if (opts.json) console.log(JSON.stringify(preview))
-      else console.log(chalk.cyan(`登出预览：${loggedIn ? '将清除消息通道登录和会话令牌' : '当前未登录，执行后状态不变'}`))
-      return
-    }
-    if (!opts.yes) {
-      if (opts.json) {
-        console.log(JSON.stringify({ ...preview, success: false, dryRun: false, code: 'CONFIRMATION_REQUIRED' }))
-        process.exit(1)
-      }
-      const { confirmed } = await inquirer.prompt([{
-        type: 'confirm',
-        name: 'confirmed',
-        message: '确认退出消息通道并清除本地会话令牌？',
-        default: false,
-      }])
-      if (!confirmed) {
-        console.log(chalk.gray('已取消'))
-        return
-      }
-    }
-    configService.set('wechatOcToken', '')
-    configService.set('wechatOcAccountId', '')
-    configService.set('wechatOcSyncBuf', '')
-    // 登出后历史 context_token 失效, 一并清空
-    configService.setContextTokens({})
-    if (opts.json) console.log(JSON.stringify({ success: true, action: 'wechat-channel.logout', changed: loggedIn }))
-    else console.log(chalk.green('✓ 已退出登录'))
-  })
-
-// ==================== whitelist ====================
-const whitelistCmd = program
-  .command('whitelist')
-  .description('白名单管理 (不传参数显示列表)')
-
-whitelistCmd
-  .action(() => {
-    const entries = whitelistService.getWhitelistEntries()
-    if (entries.length === 0) {
-      console.log(chalk.gray('白名单为空'))
-      console.log(chalk.gray('使用 weflow-cli whitelist add <昵称> 添加'))
-      return
-    }
-    console.log(chalk.cyan(`白名单 (${entries.length}):\n`))
-    console.log(chalk.gray('序号  wxid                          昵称              添加时间'))
-    console.log(chalk.gray('─'.repeat(80)))
-    for (let i = 0; i < entries.length; i++) {
-      const e = entries[i]
-      const num = String(i + 1).padStart(2)
-      const id = (e.wxid || '').padEnd(28)
-      const name = (e.displayName || '').slice(0, 16).padEnd(16)
-      const ts = e.addedAt ? new Date(e.addedAt).toLocaleString('zh-CN') : '-'
-      console.log(`${num}  ${id} ${name} ${ts}`)
-    }
-  })
-
-whitelistCmd
-  .command('add <target>')
-  .description('添加白名单 (支持 wxid/昵称/备注名/序号)')
-  .option('--dry-run', '仅预览，不修改白名单')
-  .option('--yes', '确认执行')
-  .option('--json', '输出 JSON 格式')
-  .action(async (target: string, opts) => {
-    // 解析目标
-    let wxid: string
-    let displayName = target
-    if (target.startsWith('wxid_') || target.includes('@chatroom') || target.includes('@openim')) {
-      wxid = target
-    } else {
-      try {
-        wxid = await resolveTalker(target, !!opts.json, !!opts.json)
-        const sessions = await chatService.listSessions(undefined, 50)
-        const match = sessions.find(s => s.username === wxid)
-        if (match) displayName = match.displayName || target
-      } catch (e: any) {
-        if (opts.json) console.log(JSON.stringify({ success: false, code: 'TALKER_RESOLUTION_FAILED', error: e.message }))
-        else console.log(chalk.red(`✗ ${e.message}`))
-        if (opts.json) process.exit(1)
-        return
-      }
-    }
-
-    // 检查是否已在名单中
-    if (whitelistService.isAllowed(wxid)) {
-      if (opts.json) console.log(JSON.stringify({ success: true, action: 'whitelist.add', changed: false, target: { wxid, displayName } }))
-      else console.log(chalk.yellow(`"${displayName}" (${wxid}) 已在白名单中`))
-      return
-    }
-
-    // 黑名单中的目标禁止加入白名单
-    if (whitelistService.isBlocked(wxid)) {
-      if (opts.json) {
-        console.log(JSON.stringify({ success: false, code: 'TARGET_BLOCKED', error: '目标位于黑名单中', target: { wxid, displayName } }))
-        process.exit(1)
-      }
-      console.log(chalk.red(`\n❌ "${displayName}" (${wxid}) 在黑名单中, 禁止加入白名单`))
-      console.log(chalk.gray(`  先解除: weflow-cli blacklist rm ${wxid}\n`))
-      return
-    }
-
-    const preview = { action: 'whitelist.add', target: { wxid, displayName } }
-    if (opts.dryRun) {
-      if (opts.json) console.log(JSON.stringify({ success: true, dryRun: true, ...preview }))
-      else console.log(chalk.cyan(`将添加 "${displayName}" (${wxid}) 到白名单`))
-      return
-    }
-    if (opts.json && !opts.yes) {
-      console.log(JSON.stringify({ success: false, code: 'CONFIRMATION_REQUIRED', error: '使用 --yes 确认添加白名单', ...preview }))
-      process.exit(1)
-    }
-
-    // 三重确认
-    if (!opts.yes) {
-      console.log(chalk.cyan(`\n⚠️  即将添加以下联系人到白名单:`))
-      console.log(chalk.white(`  昵称: ${displayName}`))
-      console.log(chalk.gray(`  wxid: ${wxid}`))
-      console.log(chalk.yellow(`  添加后，该联系人可向你收发消息\n`))
-
-      const { q1 } = await inquirer.prompt([{
-        type: 'confirm',
-        name: 'q1',
-        message: `确认添加 "${displayName}" 到白名单？`,
-        default: false,
-      }])
-      if (!q1) { console.log(chalk.gray('已取消')); return }
-
-      const { q2 } = await inquirer.prompt([{
-        type: 'input',
-        name: 'q2',
-        message: `请输入 "确认" 以继续:`,
-      }])
-      if (q2 !== '确认') { console.log(chalk.gray('已取消')); return }
-    }
-
-    whitelistService.addDirect(wxid, displayName)
-    if (opts.json) console.log(JSON.stringify({ success: true, changed: true, ...preview }))
-    else console.log(chalk.green(`\n✓ 已添加 "${displayName}" (${wxid}) 到白名单`))
-  })
-
-whitelistCmd
-  .command('rm <wxid>')
-  .description('移除白名单中的 wxid')
-  .option('--dry-run', '仅预览，不修改白名单')
-  .option('--yes', '确认执行')
-  .option('--json', '输出 JSON 格式')
-  .action(async (wxid: string, opts) => {
-    const name = whitelistService.lookupName(wxid)
-    const exists = whitelistService.isAllowed(wxid)
-    const preview = { action: 'whitelist.remove', target: { wxid, displayName: name } }
-    if (!exists) {
-      if (opts.json) console.log(JSON.stringify({ success: false, code: 'NOT_FOUND', error: '目标不在白名单中', ...preview }))
-      else console.log(chalk.yellow(`未找到: ${wxid}`))
-      if (opts.json) process.exit(1)
-      return
-    }
-    if (opts.dryRun) {
-      if (opts.json) console.log(JSON.stringify({ success: true, dryRun: true, ...preview }))
-      else console.log(chalk.cyan(`将从白名单移除: ${name} (${wxid})`))
-      return
-    }
-    if (opts.json && !opts.yes) {
-      console.log(JSON.stringify({ success: false, code: 'CONFIRMATION_REQUIRED', error: '使用 --yes 确认移除白名单', ...preview }))
-      process.exit(1)
-    }
-    if (!opts.yes) {
-      const { confirmed } = await inquirer.prompt([{
-        type: 'confirm', name: 'confirmed', message: `确认从白名单移除 "${name}"？`, default: false,
-      }])
-      if (!confirmed) { console.log(chalk.gray('已取消')); return }
-    }
-    if (whitelistService.remove(wxid)) {
-      if (opts.json) console.log(JSON.stringify({ success: true, changed: true, ...preview }))
-      else console.log(chalk.green(`✓ 已移除: ${name} (${wxid})`))
-    }
-  })
-
-whitelistCmd
-  .command('clear')
-  .description('清空白名单')
-  .option('--dry-run', '仅预览，不清空白名单')
-  .option('--yes', '确认清空白名单')
-  .option('--json', '输出 JSON 格式')
-  .action(async (opts) => {
-    if (opts.dryRun) {
-      const preview = { success: true, dryRun: true, action: 'whitelist.clear', entryCount: whitelistService.getWhitelistEntries().length }
-      if (opts.json) console.log(JSON.stringify(preview))
-      else console.log(chalk.cyan(`白名单清空预览：将移除 ${preview.entryCount} 项。`))
-      return
-    }
-    if (!opts.yes) {
-      if (opts.json) {
-        console.log(JSON.stringify({ success: false, code: 'CONFIRMATION_REQUIRED', error: '使用 --yes 确认清空白名单' }))
-        process.exit(1)
-      }
-      const { confirm } = await inquirer.prompt([{
-        type: 'confirm',
-        name: 'confirm',
-        message: '确定要清空所有白名单吗？',
-        default: false,
-      }])
-      if (!confirm) return
-    }
-    whitelistService.clear()
-    if (opts.json) console.log(JSON.stringify({ success: true, action: 'whitelist.clear' }))
-    else console.log(chalk.green('✓ 白名单已清空'))
-  })
-
-whitelistCmd
-  .command('list')
-  .description('以机器可读格式显示白名单')
-  .option('--json', '输出 JSON 格式，包含本地敏感标识')
-  .action((opts) => {
-    const entries = whitelistService.getWhitelistEntries()
-    if (opts.json) console.log(JSON.stringify({ success: true, entries }, null, 2))
-    else console.log(entries.map(entry => `${entry.wxid}\t${entry.displayName || ''}`).join('\n'))
-  })
+registerWhitelistCommands(program)
 
 // ==================== blacklist ====================
 const blacklistCmd = program
@@ -4019,174 +2311,9 @@ blacklistCmd
     else console.log(entries.map(entry => `${entry.wxid}\t${entry.displayName || ''}`).join('\n'))
   })
 
-// ==================== audit (发送审计日志) ====================
-const auditCmd = program
-  .command('audit')
-  .description('发送审计日志查询 (记录所有 send 尝试)')
+registerAuditCommands(program)
 
-auditCmd
-  .command('list')
-  .description('查看最近发送记录 (默认最近 20 条)')
-  .option('-n, --limit <number>', '最大条数', '20')
-  .option('--all', '显示全部 (含失败)')
-  .option('--failed', '只看失败')
-  .option('--target <wxid>', '按目标 wxid 过滤')
-  .option('--json', '输出 JSON 格式，不返回审计文件路径')
-  .action((opts) => {
-    const filter = (e: any) => {
-      if (opts.target && e.targetWxid !== opts.target) return false
-      if (opts.failed && e.success) return false
-      if (!opts.all && !opts.failed && !e.success) {
-        // 默认不显示被拦截的 (黑名单/速率/长度), 仅显示实际发送失败
-        if (e.error && (e.error.includes('blacklist') || e.error.includes('rate') || e.error.includes('too long'))) return false
-      }
-      return true
-    }
-    const limit = parseCliInteger(opts.limit, 'limit', 1, 10000, opts.json)
-    const entries = whitelistService.readAudit(limit, filter)
-    const logPath = join(homedir(), '.weflow-cli', 'audit-send.log')
-    if (opts.json) {
-      console.log(JSON.stringify({ success: true, entries }, null, 2))
-      return
-    }
-    if (entries.length === 0) {
-      console.log(chalk.gray('无审计记录'))
-      console.log(chalk.gray(`日志文件: ${logPath}`))
-      return
-    }
-
-    console.log(chalk.cyan(`发送审计 (最近 ${entries.length} 条):\n`))
-    for (const e of entries) {
-      const time = new Date(e.timestamp).toLocaleString('zh-CN')
-      const status = e.success ? chalk.green('✓') : chalk.red('✗')
-      const name = e.targetName || e.targetWxid
-      const err = e.error ? chalk.gray(` [${e.error}]`) : ''
-      console.log(`${status} ${chalk.gray(`[${time}]`)} ${chalk.blue(name)} (${e.targetWxid}) <${e.kind}> ${chalk.gray(e.preview || '')}${err}`)
-    }
-    console.log(chalk.gray(`\n日志文件: ${logPath}`))
-  })
-
-auditCmd
-  .command('stats')
-  .description('审计统计 (成功/失败次数, 热门目标)')
-  .option('--json', '输出 JSON 格式')
-  .action((opts) => {
-    const entries = whitelistService.readAudit()
-    if (entries.length === 0) {
-      if (opts.json) { console.log(JSON.stringify({ success: true, total: 0, succeeded: 0, failed: 0, topTargets: [] })); return }
-      console.log(chalk.gray('无审计记录'))
-      return
-    }
-    const success = entries.filter(e => e.success).length
-    const failed = entries.length - success
-    const byTarget = new Map<string, number>()
-    for (const e of entries) {
-      const key = e.targetName || e.targetWxid
-      byTarget.set(key, (byTarget.get(key) || 0) + 1)
-    }
-    const top = [...byTarget.entries()].sort((a, b) => b[1] - a[1]).slice(0, 10)
-
-    if (opts.json) {
-      console.log(JSON.stringify({
-        success: true,
-        total: entries.length,
-        succeeded: success,
-        failed,
-        topTargets: top.map(([target, count]) => ({ target, count })),
-        sizeBytes: whitelistService.auditSize(),
-      }, null, 2))
-      return
-    }
-
-    console.log(chalk.cyan('发送审计统计:\n'))
-    console.log(`  总记录: ${entries.length}`)
-    console.log(`  ${chalk.green('成功')}: ${success}  ${chalk.red('失败')}: ${failed}`)
-    const sizeKB = (whitelistService.auditSize() / 1024).toFixed(1)
-    console.log(chalk.gray(`  日志大小: ${sizeKB} KB\n`))
-    console.log(chalk.cyan('热门目标 (Top 10):'))
-    for (const [name, n] of top) {
-      console.log(`  ${String(n).padStart(4)}  ${name}`)
-    }
-  })
-
-auditCmd
-  .command('clear')
-  .description('清空审计日志')
-  .option('--dry-run', '仅预览，不清空审计日志')
-  .option('--yes', '确认清空审计日志')
-  .option('--json', '输出 JSON 格式')
-  .action(async (opts) => {
-    if (opts.dryRun) {
-      const preview = { success: true, dryRun: true, action: 'audit.clear', entryCount: whitelistService.readAudit().length }
-      if (opts.json) console.log(JSON.stringify(preview))
-      else console.log(chalk.cyan(`审计日志清空预览：将移除 ${preview.entryCount} 条记录。`))
-      return
-    }
-    if (!opts.yes) {
-      if (opts.json) {
-        console.log(JSON.stringify({ success: false, code: 'CONFIRMATION_REQUIRED', error: '使用 --yes 确认清空审计日志' }))
-        process.exit(1)
-      }
-      const { confirm } = await inquirer.prompt([{
-        type: 'confirm',
-        name: 'confirm',
-        message: '确定要清空所有审计记录吗？',
-        default: false,
-      }])
-      if (!confirm) return
-    }
-    try {
-      const { mkdirSync, writeFileSync } = await import('fs')
-      const stateDir = join(homedir(), '.weflow-cli')
-      mkdirSync(stateDir, { recursive: true })
-      writeFileSync(join(stateDir, 'audit-send.log'), '', 'utf8')
-      if (opts.json) console.log(JSON.stringify({ success: true, action: 'audit.clear' }))
-      else console.log(chalk.green('✓ 审计日志已清空'))
-    } catch (e: any) {
-      if (opts.json) {
-        console.log(JSON.stringify({ success: false, code: 'AUDIT_CLEAR_FAILED', error: '无法清空审计日志' }))
-        process.exit(1)
-      } else {
-        console.log(chalk.red(`✗ 清空失败: ${e.message}`))
-      }
-    }
-  })
-
-// ==================== media-export (本地缓存媒体解密导出) ====================
-// 与 `media`（用 hardlink.db 做 md5 精确匹配）分工不同：
-// 这个命令真的把 `msg/attach` 下的 .dat 解成图片、把 `msg/video` 的 mp4 复制出来。
-program
-  .command('media-export')
-  .description('解密本地缓存的图片（.dat V2）并复制视频；只读、不联网')
-  .option('--since <YYYY-MM>', '起始月份')
-  .option('--until <YYYY-MM>', '结束月份')
-  .option('--out <dir>', '输出目录（默认 output/media）')
-  .option('--workers <n>', '并发数', '6')
-  .option('--limit <n>', '最多处理多少个 .dat（0=不限）', '0')
-  .option('--no-video', '只导出图片，不复制视频')
-  .option('--no-wxam', '不解码 WxAM 原图（只解明文缩略图）')
-  .option('--ffmpeg <path>', 'ffmpeg 路径（默认取环境变量 WEFLOW_FFMPEG 或 PATH）')
-  .option('--dry-run', '只统计，不落盘')
-  .option('--json', '输出 JSON')
-  .action(async (opts) => {
-    const { spawn } = await import('child_process')
-    const script = join(resolvePackageRoot(), 'scripts', 'media_export.py')
-    const args = [script]
-    if (opts.since) args.push('--since', opts.since)
-    if (opts.until) args.push('--until', opts.until)
-    if (opts.out) args.push('--out', opts.out)
-    args.push('--workers', String(parseCliInteger(opts.workers, 'workers', 1, 32, !!opts.json)))
-    if (opts.limit && opts.limit !== '0') {
-      args.push('--limit', String(parseCliInteger(opts.limit, 'limit', 1, 100000, !!opts.json)))
-    }
-    if (opts.video === false) args.push('--no-video')
-    if (opts.wxam === false) args.push('--no-wxam')
-    if (opts.ffmpeg) args.push('--ffmpeg', String(opts.ffmpeg))
-    if (opts.dryRun) args.push('--dry-run')
-    if (opts.json) args.push('--json')
-    const child = spawn(getPythonCommand(), args, { stdio: 'inherit', windowsHide: true })
-    child.on('exit', (code) => process.exit(code || 0))
-  })
+registerMediaExportCommands(program)
 
 // ==================== sns (朋友圈本地缓存) ====================
 const snsCmd = program
@@ -4202,6 +2329,7 @@ snsCmd
   .option('-o, --offset <number>', '偏移量', '0')
   .option('--start <timestamp>', '开始时间戳 (秒)')
   .option('--end <timestamp>', '结束时间戳 (秒)')
+  .option('--with-comments', '同时带上每条动态的评论与点赞（来自 SnsMessage_tmp3）')
   .option('--json', '输出 JSON 格式')
   .action(async (opts) => {
     if (!configService.isConfigured()) {
@@ -4238,6 +2366,7 @@ snsCmd
       keyword: opts.keyword,
       startTime,
       endTime,
+      withComments: Boolean(opts.withComments),
     })
 
     if (!result.success || !result.timeline || result.timeline.length === 0) {
@@ -4345,6 +2474,129 @@ snsCmd
   })
 
 snsCmd
+  .command('comments')
+  .description('朋友圈的评论与点赞（来自本地 SnsMessage_tmp3）')
+  .option('--tid <id>', '只看这一条动态（SnsTimeLine.tid，也就是评论表里的 feed_id）')
+  .option('-n, --limit <number>', '每条动态最多取多少条', '200')
+  .option('--json', '输出 JSON 格式')
+  .action(async (opts) => {
+    if (!configService.isConfigured()) {
+      if (opts.json) { console.log(JSON.stringify({ success: false, code: 'NOT_INITIALIZED', error: '未完成初始化' })); process.exit(1) }
+      console.log(chalk.red('\n❌ 还没配置\n  运行: weflow-cli init\n'))
+      process.exit(1)
+    }
+    const conn = await chatService.connect()
+    if (!conn.success) {
+      if (opts.json) { console.log(JSON.stringify({ success: false, code: 'DATABASE_CONNECTION_FAILED', error: '数据库连接失败' })); process.exit(1) }
+      console.log(chalk.red(`\n❌ 数据库连接失败: ${conn.error}\n`))
+      process.exit(1)
+    }
+    if (!chatService.isSnsSupported()) {
+      if (opts.json) { console.log(JSON.stringify({ success: false, code: 'SNS_UNAVAILABLE', error: '当前数据通道不支持朋友圈查询' })); process.exit(1) }
+      console.log(chalk.red('\n❌ 当前数据通道不支持朋友圈查询\n'))
+      process.exit(1)
+    }
+
+    // 原样当字符串传：feed_id 19 位，Number() 会截断
+    const tid = opts.tid === undefined ? undefined : String(opts.tid)
+    if (tid !== undefined && !/^-?\d+$/.test(tid)) {
+      if (opts.json) { console.log(JSON.stringify({ success: false, code: 'BAD_ARGUMENT', error: '--tid 必须是数字' })); process.exit(1) }
+      console.log(chalk.red('✗ --tid 必须是数字（SnsTimeLine.tid）'))
+      process.exit(1)
+    }
+    const limit = parseCliInteger(opts.limit, 'limit', 1, 5000, opts.json)
+    const result = await chatService.getSnsComments({ tid, limit })
+    if (!result.success) {
+      if (opts.json) { console.log(JSON.stringify({ success: false, code: 'SNS_COMMENTS_FAILED', error: result.error || '读取评论失败' })); process.exit(1) }
+      console.log(chalk.gray(`读取评论失败${result.error ? `: ${result.error}` : ''}`))
+      return
+    }
+    const feeds = result.feeds || []
+    if (opts.json) {
+      console.log(JSON.stringify({ success: true, feeds }, null, 2))
+      return
+    }
+    if (feeds.length === 0) {
+      console.log(chalk.gray('没有找到评论或点赞（只统计本地已缓存的部分）'))
+      return
+    }
+    console.log(chalk.cyan(`朋友圈评论/点赞（${feeds.length} 条动态）：`))
+    for (const feed of feeds.slice(0, 20)) {
+      console.log(chalk.white(`  动态 ${feed.feed_id} ｜ 评论 ${feed.comment_count} ｜ 赞 ${feed.like_count}`))
+      for (const c of (feed.comments || []).slice(0, 5)) {
+        console.log(chalk.gray(`    ${c.from_nickname || c.from_username}: ${String(c.text || '').slice(0, 80)}`))
+      }
+    }
+    console.log(chalk.gray('注: 仅本地已缓存部分；点开朋友圈会让更多数据落盘'))
+  })
+
+snsCmd
+  .command('media')
+  .description('把一条动态的图片/视频落到本地文件（视频是明文 mp4，图片是 V2 解密）')
+  .option('--tid <id>', 'SnsTimeLine.tid（必填；sns timeline --json 里有）')
+  .option('-o, --out <dir>', '把找到的文件拷到这个目录')
+  .option('--json', '输出 JSON 格式')
+  .action(async (opts) => {
+    if (!opts.tid) {
+      if (opts.json) { console.log(JSON.stringify({ success: false, code: 'BAD_ARGUMENT', error: '需要 --tid' })); process.exit(1) }
+      console.log(chalk.red('✗ 需要 --tid（先跑 `weflow-cli sns timeline --json` 看 tid）'))
+      process.exit(1)
+    }
+    const snsPath = configService.get('snsDbPath')
+    const snsKey = configService.get('snsKey')
+    const snsSalt = configService.get('snsSalt')
+    if (!snsPath || !snsKey || !snsSalt) {
+      if (opts.json) { console.log(JSON.stringify({ success: false, code: 'SNS_NOT_CONFIGURED', error: '缺少 sns.db 配置' })); process.exit(1) }
+      console.log(chalk.red('✗ 缺少 sns.db 配置，请先运行 weflow-cli sns capture-key'))
+      process.exit(1)
+    }
+    const { execFile: execFileSns } = await import('child_process')
+    const { promisify: promisifySns } = await import('util')
+    const argv = [join(resolvePackageRoot(), 'scripts', 'sns_media.py'),
+                  '--db', snsPath, '--key', snsKey, '--salt', snsSalt,
+                  '--tid', String(opts.tid)]
+    if (opts.out) argv.push('--out', String(opts.out))
+    argv.push('--json')
+    try {
+      const { stdout } = await promisifySns(execFileSns)(getPythonCommand(), argv, {
+        timeout: 300_000, maxBuffer: 16 * 1024 * 1024,
+        env: createPythonProcessEnv({ WEFLOW_OWN_WXID: configService.get('wxid') || '' }),
+      })
+      const line = String(stdout).trim().split(String.fromCharCode(10)).filter((x) => x.trim()).pop() || '{}'
+      const r = JSON.parse(line)
+      if (!r.success) {
+        if (opts.json) { console.log(JSON.stringify(r)); process.exit(1) }
+        console.log(chalk.red(`✗ ${r.error || '解析失败'}`))
+        process.exit(1)
+      }
+      if (opts.json) { console.log(JSON.stringify(r, null, 2)); return }
+      console.log(chalk.cyan(`动态 ${r.tid}：${r.nickname || r.username}`))
+      console.log(chalk.gray(`  ${String(r.content || '').slice(0, 60)}`))
+      console.log(chalk.white(`  媒体 ${r.resolved}/${r.total} 已定位`))
+      for (const m of r.media || []) {
+        if (!m.resolved) {
+          console.log(`  ${chalk.gray('·')} ${String(m.kind).padEnd(6)} ${m.why || '未定位'}`)
+          continue
+        }
+        // 用 `~` 而不是 `✓`：这是按特征（时长/尺寸 + mtime）推断的归属，不是硬关联；
+        // 同时把 mtime 距离、候选数、置信度打出来，免得看着像确定证据（复审意见 P1）。
+        const bits: string[] = []
+        if (typeof m.mtime_delta === 'number') bits.push(`Δ${Math.round(m.mtime_delta)}s`)
+        if (typeof m.candidates === 'number' && m.candidates > 1) bits.push(`${m.candidates}候选`)
+        if (m.confidence && m.confidence !== 'high') bits.push(`[${m.confidence}]`)
+        const where = m.exported || m.path || ''
+        console.log(`  ${chalk.yellow('~')} ${String(m.kind).padEnd(6)} ${where}${bits.length ? '  ' + bits.join('  ') : ''}`)
+      }
+      return
+    } catch (e: any) {
+      const msg = pythonFailureMessage(e, '解析朋友圈媒体失败')
+      if (opts.json) { console.log(JSON.stringify({ success: false, code: 'SNS_MEDIA_FAILED', error: msg })); process.exit(1) }
+      console.log(chalk.red(`✗ ${msg}`))
+      process.exit(1)
+    }
+  })
+
+snsCmd
   .command('capture-key')
   .description('从微信进程捕获 sns.db 解密密钥 (需打开微信朋友圈触发)')
   .option('--dry-run', '仅预览，不扫描进程或修改配置')
@@ -4412,6 +2664,54 @@ snsCmd
       console.log(chalk.gray('  weflow-cli config set snsDbPath <path>'))
       console.log(chalk.gray('  weflow-cli config set snsSalt <32位hex>'))
       return
+    }
+
+    // 0) 先用**已配置的共享口令**派生（sns.db 与消息库同一套 PBKDF2 方案，实测首页 HMAC 通过）。
+    //    这条路不需要 Hook、不需要点朋友圈，issue #16 里"点了朋友圈也拿不到"的用户大多卡在 Hook。
+    console.log(chalk.gray('\n先尝试用共享口令派生（不需要点朋友圈）...'))
+    try {
+      const { execFile: execFileSyncSns } = await import('child_process')
+      const { promisify: promisifySns } = await import('util')
+      const snsOut = await promisifySns(execFileSyncSns)(getPythonCommand(), [
+        join(resolvePackageRoot(), 'scripts', 'sns_derive_key.py'), '--db', snsPath, '--json',
+      ], { timeout: 60_000 })
+      const parsed = JSON.parse(String(snsOut.stdout).trim().split('\n').pop() || '{}')
+      if (parsed.ok && parsed.key) {
+        configService.set('snsDbPath', snsPath)
+        configService.set('snsSalt', String(parsed.salt))
+        configService.set('snsKey', String(parsed.key))
+        console.log(chalk.green('✓ 已用共享口令派生出 sns.db 密钥（不需要点朋友圈）'))
+        if (opts.json) console.log(JSON.stringify({ success: true, action: 'sns.capture-key', via: 'passphrase' }))
+        return
+      }
+      console.log(chalk.gray(`  口令派生未命中（${parsed.reason || '未知原因'}），继续尝试扫描`))
+    } catch (e: any) {
+      console.log(chalk.gray(`  口令派生跳过（${e?.message || e}）`))
+    }
+
+    // 先试扫描：sns.db 的密钥同样在进程内存里，命中就不用 Hook、不用点朋友圈、
+    // 也不用等那 30 秒。2026-12-06 在 Windows 微信 4.2.1.11 上**实测命中**（无口令、
+    // 只靠扫描）——原来这里写着"在已登录的 4.x 上从未成功过"，那是 4.1 时代的结论。
+    console.log(chalk.gray('\n先尝试扫描进程内存（不需要点朋友圈）...'))
+    const snsScan = await scanKeysViaMemory(90)
+    if (snsScan && snsScan.ok && snsScan.keys) {
+      let snsSalt = configService.get('snsSalt') || ''
+      if (!snsSalt && snsPath && existsSync(snsPath)) {
+        try {
+          snsSalt = readFileSync(snsPath).subarray(0, 16).toString('hex')
+        } catch { /* 读不到就退回 Hook */ }
+      }
+      const scannedKey = snsSalt ? snsScan.keys[String(snsSalt).toLowerCase()] : ''
+      if (scannedKey) {
+        configService.set('snsSalt', String(snsSalt).toLowerCase())
+        configService.set('snsKey', String(scannedKey))
+        console.log(chalk.green('✓ 已从内存扫描到 sns.db 密钥（没有 Hook，也不需要点朋友圈）'))
+        if (opts.json) console.log(JSON.stringify({ success: true, action: 'sns.capture-key', via: 'memory-scan' }))
+        return
+      }
+      console.log(chalk.gray('  扫描到了密钥，但这一台的 sns.db 不在其中，继续走 Hook'))
+    } else {
+      console.log(chalk.gray(`  扫描未命中${snsScan && snsScan.error ? `（${snsScan.error}）` : ''}，继续走 Hook`))
     }
 
     console.log(chalk.cyan('\n正在 Hook 微信进程...'))
@@ -4486,544 +2786,10 @@ snsCmd
     }
   })
 
-// ==================== fav (微信收藏) ====================
+registerFavCommands(program)
 
-const FAV_TYPE_IDS: Record<string, number> = {
-  text: 1, image: 2, video: 4, article: 5, chatrecord: 14,
-}
-const FAV_TYPE_LABELS: Record<string, string> = {
-  text: '文字', image: '图片', video: '视频', article: '文章', chatrecord: '聊天记录',
-}
-
-const favCmd = program
-  .command('fav')
-  .description('微信收藏内容查询 (4.x NT 连接)')
-
-favCmd
-  .command('list')
-  .description('列出收藏内容')
-  .option('-t, --type <type>', '类型过滤: text|image|video|article|chatrecord')
-  .option('-k, --keyword <kw>', '关键词搜索')
-  .option('-n, --limit <number>', '最大数量', '20')
-  .option('-o, --offset <number>', '偏移量', '0')
-  .option('--json', '输出 JSON 格式')
-  .action(async (opts) => {
-    const limit = parseCliInteger(opts.limit, 'limit', 1, 5000, !!opts.json)
-    const offset = parseCliInteger(opts.offset, 'offset', 0, 1_000_000, !!opts.json)
-    if (!configService.isConfigured()) {
-      if (opts.json) console.log(JSON.stringify({ success: false, code: 'NOT_INITIALIZED', error: '未完成初始化' }))
-      else console.log(chalk.red('\n❌ 还没配置\n  运行: weflow-cli init\n'))
-      process.exit(1)
-    }
-
-    // 自动发现 favorite.db
-    if (!configService.get('favDbPath')) {
-      const favPath = detectFavDbPath()
-      if (favPath) {
-        configService.set('favDbPath', favPath)
-        if (!opts.json) console.log(chalk.green(`✓ 自动发现收藏数据库: ${favPath}\n`))
-      }
-    }
-
-    const conn = await chatService.connect()
-    if (!conn.success) {
-      if (opts.json) console.log(JSON.stringify({ success: false, code: 'DATABASE_CONNECTION_FAILED', error: '数据库连接失败' }))
-      else console.log(chalk.red(`\n❌ 数据库连接失败: ${conn.error}\n`))
-      process.exit(1)
-    }
-    const favReason = chatService.favUnavailableReason()
-    if (favReason) {
-      const detail = {
-        channel: '当前数据通道不支持收藏查询 (需 4.x NT 连接)',
-        path: '未找到收藏数据库 (favorite.db)，请确认微信已登录并产生过收藏',
-        key: '收藏数据库已找到，但缺少密钥',
-      }[favReason]
-      if (opts.json) {
-        console.log(JSON.stringify({ success: false, code: 'FAVORITES_UNAVAILABLE', reason: favReason, error: detail }))
-        process.exit(1)
-      }
-      console.log(chalk.red(`\n❌ ${detail}`))
-      if (favReason === 'key') {
-        console.log(chalk.gray('  请先配置收藏密钥: weflow-cli fav set-key <64位hex密钥>'))
-        console.log(chalk.gray('  或设置全库 passphrase: weflow-cli fav set-key --passphrase <64位hex>'))
-      }
-      if (favReason === 'path') {
-        console.log(chalk.gray('  可手动指定: weflow-cli config set favDbPath <favorite.db 路径>'))
-      }
-      console.log('')
-      process.exit(1)
-    }
-
-    let favType: number | undefined
-    if (opts.type) {
-      favType = FAV_TYPE_IDS[opts.type.toLowerCase()]
-      if (!favType) {
-        if (opts.json) console.log(JSON.stringify({ success: false, code: 'INVALID_FAVORITE_TYPE', error: '收藏类型无效' }))
-        else {
-          console.log(chalk.red(`❌ 未知类型: ${opts.type}`))
-          console.log(chalk.gray('  可选: text image video article chatrecord'))
-        }
-        process.exit(1)
-      }
-    }
-
-    const result = await chatService.getFavorites({
-      limit,
-      offset,
-      keyword: opts.keyword,
-      favType,
-    })
-
-    if (!result.success || !result.favorites || result.favorites.length === 0) {
-      if (opts.json) {
-        console.log(JSON.stringify({ success: result.success, favorites: [], total: result.total || 0, error: result.error || null }))
-        if (!result.success) process.exit(1)
-      } else console.log(chalk.gray(`未找到收藏内容${result.error ? `: ${result.error}` : ''}`))
-      return
-    }
-
-    if (opts.json) {
-      console.log(JSON.stringify(result, null, 2))
-      return
-    }
-
-    const total = result.total ?? result.favorites.length
-    console.log(chalk.cyan(`收藏列表 (共 ${total} 条, 显示 ${result.favorites.length} 条):\n`))
-    for (const item of result.favorites) {
-      const time = item.update_time
-        ? new Date(Number(item.update_time) * 1000).toLocaleString('zh-CN')
-        : '未知时间'
-      const typeLabel = FAV_TYPE_LABELS[item.type_name] || item.type_name
-      const title = (item.title || '(无标题)').replace(/\n/g, ' ').slice(0, 60)
-      console.log(chalk.gray(`[${time}]`) + ` ${chalk.blue(`[${typeLabel}]`)} ${title}`)
-      if (item.source_name) console.log(chalk.gray(`    来源: ${item.source_name}`))
-      if (item.link) console.log(chalk.gray(`    ${item.link.slice(0, 90)}`))
-    }
-  })
-
-favCmd
-  .command('export <format>')
-  .description('导出收藏内容 (markdown|json)')
-  .option('-t, --type <type>', '类型过滤: text|image|video|article|chatrecord')
-  .option('-k, --keyword <kw>', '关键词搜索')
-  .option('-n, --limit <number>', '最大数量', '1000')
-  .option('-o, --output <file>', '输出文件路径')
-  .option('--json-result', '输出机器可读的导出结果，不改变文件格式')
-  .action(async (format: string, opts) => {
-    if (format !== 'markdown' && format !== 'json') {
-      if (opts.jsonResult) console.log(JSON.stringify({ success: false, code: 'INVALID_FORMAT', error: '格式仅支持 markdown 或 json' }))
-      else console.log(chalk.red('❌ 格式仅支持: markdown | json'))
-      process.exit(1)
-    }
-    const limit = parseCliInteger(opts.limit, 'limit', 0, 1_000_000, !!opts.jsonResult)
-    if (!configService.isConfigured()) {
-      if (opts.jsonResult) console.log(JSON.stringify({ success: false, code: 'NOT_INITIALIZED', error: '未完成初始化' }))
-      else console.log(chalk.red('\n❌ 还没配置\n  运行: weflow-cli init\n'))
-      process.exit(1)
-    }
-
-    if (!configService.get('favDbPath')) {
-      const favPath = detectFavDbPath()
-      if (favPath) configService.set('favDbPath', favPath)
-    }
-
-    const conn = await chatService.connect()
-    if (!conn.success) {
-      if (opts.jsonResult) console.log(JSON.stringify({ success: false, code: 'DATABASE_CONNECTION_FAILED', error: '数据库连接失败' }))
-      else console.log(chalk.red(`\n❌ 数据库连接失败: ${conn.error}\n`))
-      process.exit(1)
-    }
-    if (!chatService.isFavSupported()) {
-      if (opts.jsonResult) console.log(JSON.stringify({ success: false, code: 'FAVORITES_UNAVAILABLE', error: '当前数据通道不支持收藏查询' }))
-      else {
-        console.log(chalk.red('\n❌ 当前数据通道不支持收藏查询 (需 4.x NT 连接)'))
-        console.log(chalk.gray('  请先配置收藏密钥: weflow-cli fav set-key <64位hex密钥>\n'))
-      }
-      process.exit(1)
-    }
-
-    let favType: number | undefined
-    if (opts.type) {
-      favType = FAV_TYPE_IDS[opts.type.toLowerCase()]
-      if (!favType) {
-        if (opts.jsonResult) console.log(JSON.stringify({ success: false, code: 'INVALID_FAVORITE_TYPE', error: '收藏类型无效' }))
-        else console.log(chalk.red(`❌ 未知类型: ${opts.type}`))
-        process.exit(1)
-      }
-    }
-
-    // 全量导出: limit 为 0 时取全部
-    const result = await chatService.getFavorites({
-      limit,
-      offset: 0,
-      keyword: opts.keyword,
-      favType,
-    })
-    if (!result.success || !result.favorites) {
-      if (opts.jsonResult) console.log(JSON.stringify({ success: false, code: 'EXPORT_FAILED', error: result.error || '无内容' }))
-      else console.log(chalk.red(`导出失败: ${result.error || '无内容'}`))
-      process.exit(1)
-    }
-
-    const items = result.favorites
-    let content: string
-    if (format === 'json') {
-      content = JSON.stringify(items, null, 2)
-    } else {
-      const lines: string[] = ['# 微信收藏导出', '', `> 共 ${items.length} 条 · 导出时间 ${new Date().toLocaleString('zh-CN')}`, '']
-      for (const item of items) {
-        const time = item.update_time
-          ? new Date(Number(item.update_time) * 1000).toLocaleString('zh-CN')
-          : '未知时间'
-        const typeLabel = FAV_TYPE_LABELS[item.type_name] || item.type_name
-        lines.push(`## ${item.title || '(无标题)'}`)
-        lines.push('')
-        lines.push(`- 类型: ${typeLabel}`)
-        lines.push(`- 时间: ${time}`)
-        if (item.source_name) lines.push(`- 来源: ${item.source_name}`)
-        if (item.link) lines.push(`- 链接: <${item.link}>`)
-        if (item.desc) lines.push(`- 摘要: ${item.desc}`)
-        lines.push('')
-      }
-      content = lines.join('\n')
-    }
-
-    const outPath = opts.output || `favorites_${Date.now()}.${format === 'json' ? 'json' : 'md'}`
-    writeFileSync(outPath, content, 'utf8')
-    if (opts.jsonResult) console.log(JSON.stringify({ success: true, format, path: outPath, count: items.length }, null, 2))
-    else console.log(chalk.green(`✓ 已导出 ${items.length} 条收藏到 ${outPath}`))
-  })
-
-favCmd
-  .command('set-key [key]')
-  .description('设置收藏数据库密钥 (默认 raw key; --passphrase 表示全库共用 passphrase)')
-  .option('--passphrase', '输入的是全库共用 passphrase (自动派生 favorite.db 密钥)')
-  .option('--from-env <name>', '从环境变量读取密钥，避免密钥出现在命令参数中', 'WEFLOW_FAV_KEY')
-  .option('--dry-run', '仅验证输入并预览，不修改配置')
-  .option('--yes', '确认执行')
-  .option('--json', '输出 JSON 格式，不返回密钥或数据库路径')
-  .action(async (key: string | undefined, opts) => {
-    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(opts.fromEnv)) {
-      if (opts.json) console.log(JSON.stringify({ success: false, code: 'INVALID_ENVIRONMENT_NAME', error: '环境变量名称无效' }))
-      else console.log(chalk.red('环境变量名称无效'))
-      process.exit(1)
-    }
-    const resolvedKey = key || process.env[opts.fromEnv]
-    if (!resolvedKey) {
-      if (opts.json) console.log(JSON.stringify({ success: false, code: 'KEY_MISSING', error: `环境变量 ${opts.fromEnv} 未设置且未提供密钥` }))
-      else console.log(chalk.red(`✗ 未提供密钥；请设置环境变量 ${opts.fromEnv} 或传入 key`))
-      process.exit(1)
-    }
-    if (!/^[0-9a-fA-F]{64}$/.test(resolvedKey)) {
-      if (opts.json) console.log(JSON.stringify({ success: false, code: 'INVALID_KEY_FORMAT', error: '密钥必须是 64 位十六进制字符串' }))
-      else console.log(chalk.red('❌ 密钥格式错误: 需要 64 位十六进制字符串'))
-      process.exit(1)
-    }
-    const preview = {
-      action: 'favorites.set-key',
-      mode: opts.passphrase ? 'passphrase' : 'raw-key',
-      source: key ? 'argument' : 'environment',
-      environment: key ? null : opts.fromEnv,
-    }
-    if (opts.dryRun) {
-      if (opts.json) console.log(JSON.stringify({ success: true, dryRun: true, ...preview }))
-      else console.log(chalk.cyan(`将保存收藏数据库${opts.passphrase ? '全库 passphrase' : '密钥'}`))
-      return
-    }
-    if (opts.json && !opts.yes) {
-      console.log(JSON.stringify({ success: false, code: 'CONFIRMATION_REQUIRED', error: '使用 --yes 确认保存收藏数据库密钥', ...preview }))
-      process.exit(1)
-    }
-    if (opts.passphrase) {
-      configService.set('favPassphrase', resolvedKey)
-      configService.set('favKey', '') // 清空旧 raw key, 下次查询时重新派生
-      if (!opts.json) console.log(chalk.green('✓ 已保存全库 passphrase'))
-    } else {
-      configService.set('favKey', resolvedKey)
-      if (!opts.json) console.log(chalk.green('✓ 已保存 favorite.db raw key'))
-    }
-    let databaseDetected = !!configService.get('favDbPath')
-    if (!configService.get('favDbPath')) {
-      const favPath = detectFavDbPath()
-      if (favPath) {
-        configService.set('favDbPath', favPath)
-        databaseDetected = true
-        if (!opts.json) console.log(chalk.green(`✓ 自动发现收藏数据库: ${favPath}`))
-      } else if (!opts.json) {
-        console.log(chalk.yellow('⚠ 未自动发现 favorite.db, 请手动设置: weflow-cli config set favDbPath <path>'))
-      }
-    }
-    if (opts.json) {
-      console.log(JSON.stringify({ success: true, changed: true, databaseDetected, ...preview }))
-      return
-    }
-    console.log(chalk.cyan('\n现在可以使用收藏功能:'))
-    console.log(chalk.gray('  weflow-cli fav list'))
-    console.log(chalk.gray('  weflow-cli fav export markdown'))
-  })
-
-// ==================== send ====================
-program
-  .command('send <target> <message>')
-  .description('发送文本消息给指定联系人')
-  .option('--image <path>', '发图片')
-  .option('--file <path>', '发文件')
-  .option('--dry-run', '仅预览不实际发送')
-  .option('--yes', '确认实际发送')
-  .option('--json', '输出 JSON 格式；实际发送仍需 --yes')
-  .option('--rate-window <ms>', '速率窗口毫秒', '60000')
-  .option('--rate-max <n>', '窗口内最大发送条数', '10')
-  .action(async (target: string, message: string, opts) => {
-    if (opts.image && opts.file) {
-      if (opts.json) console.log(JSON.stringify({ success: false, code: 'CONFLICTING_MEDIA', error: '--image 与 --file 不能同时使用' }))
-      else console.log(chalk.red('--image 与 --file 不能同时使用'))
-      process.exit(1)
-    }
-
-    // Resolve target
-    let wxid: string
-    try {
-      wxid = await resolveTalker(target, !!opts.json, !!opts.json)
-    } catch (e: any) {
-      if (opts.json) console.log(JSON.stringify({ success: false, code: 'TALKER_RESOLUTION_FAILED', error: e.message }))
-      else console.log(chalk.red(`${e.message}`))
-      process.exit(1)
-    }
-
-    // 解析 displayName 用于二次确认 (优先用名单里存的)
-    let displayName = whitelistService.lookupName(wxid)
-    if (displayName === wxid) {
-      try {
-        const sessions = await chatService.listSessions(undefined, 200)
-        const match = sessions.find(s => s.username === wxid)
-        if (match?.displayName) displayName = match.displayName
-      } catch {}
-    }
-
-    // 类型与预览
-    const kind: 'text' | 'image' | 'file' = opts.image ? 'image' : opts.file ? 'file' : 'text'
-    let preview = message.slice(0, 80) + (message.length > 80 ? '...' : '')
-    if (kind !== 'text') {
-      const mediaPath = String(opts.image || opts.file)
-      try {
-        const mediaStat = statSync(mediaPath)
-        if (!mediaStat.isFile() || mediaStat.size === 0) throw new Error('invalid media')
-        preview = `[${kind}] ${basename(mediaPath)} (${mediaStat.size} bytes)`
-      } catch {
-        if (opts.json) console.log(JSON.stringify({ success: false, code: 'INVALID_MEDIA_FILE', kind }))
-        else console.log(chalk.red('媒体路径必须指向可读取的非空文件'))
-        process.exit(1)
-      }
-    }
-
-    // 文本长度限制 (仅文本)
-    if (kind === 'text' && message.length > MAX_TEXT_LENGTH) {
-      if (opts.json) console.log(JSON.stringify({ success: false, code: 'MESSAGE_TOO_LONG', error: `文本上限为 ${MAX_TEXT_LENGTH} 字符` }))
-      else {
-        console.log(chalk.red(`\n❌ 文本过长 (${message.length} 字符), 上限 ${MAX_TEXT_LENGTH}`))
-        console.log(chalk.gray('  过长内容请拆分多条或使用 --file 发送文件\n'))
-      }
-      whitelistService.auditSend({
-        timestamp: Date.now(), action: 'send', targetWxid: wxid, targetName: displayName,
-        kind, success: false, preview, error: `text too long (${message.length})`,
-      })
-      process.exit(1)
-    }
-
-    // 三道闸（黑名单 → 白名单 → 限速）与"每次尝试都写审计"在 `src/services/outboundSend.ts`
-    // 里**只有一份**，因为 2026-10-01 起有了第二条发送路（`draft --pick N --send`，见 D-063）。
-    // 两份写同一件事，分叉的后果具体是"某一条路绕过了白名单"。
-    const policy = parseOutboundPolicy(Number(opts.rateWindow), Number(opts.rateMax))
-    if ('code' in policy) {
-      if (opts.json) console.log(JSON.stringify({ success: false, code: policy.code, error: policy.error }))
-      else console.log(chalk.red('速率参数无效：rate-window 必须为 1000-3600000，rate-max 必须为 1-100'))
-      process.exit(1)
-    }
-    const attempt = {
-      wxid, displayName, kind, preview, text: message,
-      mediaPath: kind === 'text' ? undefined : String(opts.image || opts.file),
-    }
-    const decision = authorizeOutbound(attempt, policy)
-    if (!decision.ok) {
-      const { refusal } = decision
-      if (opts.json) {
-        console.log(JSON.stringify({
-          success: false, code: refusal.code, error: refusal.error,
-          ...(refusal.code === 'TARGET_BLOCKED' || refusal.code === 'TARGET_NOT_ALLOWED'
-            ? { target: { wxid, displayName } } : {}),
-          ...(refusal.rateLimit ? { rateLimit: refusal.rateLimit } : {}),
-        }))
-      } else if (refusal.code === 'TARGET_BLOCKED') {
-        console.log(chalk.red('\n❌ 目标在黑名单中，绝对禁止发送'))
-        console.log(chalk.gray(`  wxid: ${wxid}`))
-        console.log(chalk.gray(`  解除: weflow-cli blacklist rm ${wxid}\n`))
-      } else if (refusal.code === 'TARGET_NOT_ALLOWED') {
-        console.log(chalk.red('\n❌ 目标不在白名单中，拒绝发送'))
-        console.log(chalk.gray(`  先运行: weflow-cli whitelist add ${target}`))
-        console.log(chalk.gray(`  查看名单: weflow-cli whitelist\n`))
-      } else {
-        const rate = refusal.rateLimit!
-        console.log(chalk.red(`\n❌ 触发速率限制: 最近 ${rate.windowMs / 1000}s 内已发送 ${rate.count} 条 (上限 ${rate.max})`))
-        console.log(chalk.gray('  请稍后再试, 或调整 --rate-window / --rate-max\n'))
-      }
-      process.exit(1)
-    }
-    const rate = decision.rate
-
-    // 二次确认 — 同时显示 wxid + displayName + 消息预览
-    const actionPreview = {
-      action: 'send',
-      target: { wxid, displayName },
-      kind,
-      preview,
-      rateLimit: { count: rate.count, max: rate.max, windowMs: rate.windowMs },
-    }
-    if (!opts.json) {
-      console.log(chalk.cyan('\n⚠️  即将发送:'))
-      console.log(chalk.white(`  目标: ${displayName}`))
-      console.log(chalk.gray(`  wxid: ${wxid}`))
-      console.log(chalk.gray(`  类型: ${kind}`))
-      console.log(chalk.gray(`  预览: ${preview}`))
-      console.log(chalk.gray(`  速率: ${rate.count}/${rate.max} (窗口 ${rate.windowMs / 1000}s)\n`))
-    }
-
-    if (opts.dryRun) {
-      if (opts.json) console.log(JSON.stringify({ success: true, dryRun: true, ...actionPreview }))
-      else console.log(chalk.yellow('⚠️  --dry-run 模式, 不实际发送'))
-      return
-    }
-
-    if (opts.json && !opts.yes) {
-      console.log(JSON.stringify({ success: false, code: 'CONFIRMATION_REQUIRED', error: '使用 --yes 确认发送', ...actionPreview }))
-      process.exit(1)
-    }
-
-    if (!opts.yes) {
-      const { confirm } = await inquirer.prompt([{
-        type: 'confirm',
-        name: 'confirm',
-        message: `确认发送给 ${chalk.cyan(displayName)} (${wxid})？`,
-        default: false,
-      }])
-      if (!confirm) {
-        console.log(chalk.gray('已取消'))
-        return
-      }
-    }
-
-    // Login check
-    const token = configService.get('wechatOcToken')
-    if (!token) {
-      if (opts.json) console.log(JSON.stringify({ success: false, code: 'MESSAGE_CHANNEL_NOT_LOGGED_IN', error: '消息通道未登录' }))
-      else {
-        console.log(chalk.red('\n❌ 未登录消息通道'))
-        console.log(chalk.gray('  先运行: weflow-cli login-wechat\n'))
-      }
-      process.exit(1)
-    }
-
-    // 真的发 + 按结果写审计，都在共享模块里（与 `draft --send` 同一份）
-    const { success, error: errorMsg } = await performOutbound(attempt)
-
-    if (success) {
-      if (opts.json) console.log(JSON.stringify({ success: true, ...actionPreview }))
-      else console.log(chalk.green('✓ 发送成功'))
-    } else {
-      if (opts.json) console.log(JSON.stringify({ success: false, code: 'SEND_FAILED', error: errorMsg, ...actionPreview }))
-      else console.log(chalk.red(`✗ 发送失败 — ${errorMsg}`))
-      if (opts.json) process.exit(1)
-    }
-  })
-
-// ==================== listen ====================
-program
-  .command('listen')
-  .description('监听微信消息 (Ctrl+C 退出)')
-  .option('--target <wxid>', '只显示指定用户的消息')
-  .option('--dry-run', '仅预览，不连接消息通道或输出消息')
-  .option('--yes', '确认启动人工前台监听')
-  .option('--json', '输出机器可读预览；实际监听必须在交互终端执行')
-  .action(async (opts) => {
-    const preview = {
-      success: true,
-      dryRun: true,
-      action: 'wechat-channel.listen',
-      interactiveRequired: true,
-      outputsMessageContent: true,
-      targetRestricted: !!opts.target,
-    }
-    if (opts.dryRun) {
-      if (opts.json) console.log(JSON.stringify(preview))
-      else console.log(chalk.cyan('监听预览：将前台持续接收并显示白名单消息，需 Ctrl+C 退出'))
-      return
-    }
-    if (opts.json) {
-      console.log(JSON.stringify({ ...preview, success: false, dryRun: false, code: 'INTERACTIVE_REQUIRED' }))
-      process.exit(1)
-    }
-    if (!opts.yes) {
-      const { confirmed } = await inquirer.prompt([{
-        type: 'confirm',
-        name: 'confirmed',
-        message: '确认在当前终端持续监听并显示白名单消息？',
-        default: false,
-      }])
-      if (!confirmed) {
-        console.log(chalk.gray('已取消'))
-        return
-      }
-    }
-    const token = configService.get('wechatOcToken')
-    if (!token) {
-      console.log(chalk.red('\n❌ 未登录消息通道'))
-      console.log(chalk.gray('  先运行: weflow-cli login-wechat\n'))
-      process.exit(1)
-    }
-
-    // Whitelist must be non-empty before listening
-    const wl = whitelistService.getList()
-    if (wl.length === 0) {
-      console.log(chalk.red('\n❌ 白名单为空，拒绝监听'))
-      console.log(chalk.gray('  为了防止收到非预期消息，必须先配置白名单'))
-      console.log(chalk.gray('  运行: weflow-cli whitelist add <昵称>\n'))
-      process.exit(1)
-    }
-    console.log(chalk.gray(`当前白名单: ${wl.length} 项`))
-    const bl = whitelistService.getBlacklist()
-    if (bl.length > 0) {
-      console.log(chalk.gray(`当前黑名单: ${bl.length} 项 (绝对拦截)`))
-    }
-
-    const service = new WechatMessageService({ token })
-    console.log(chalk.cyan('\n开始监听消息... (Ctrl+C 退出)\n'))
-
-    service.onMessage((msg) => {
-      // Whitelist filter (strict)
-      if (!whitelistService.isAllowed(msg.fromUserId)) {
-        return
-      }
-      // Target filter
-      if (opts.target && msg.fromUserId !== opts.target) {
-        return
-      }
-
-      const time = new Date(msg.timestampMs).toLocaleString('zh-CN')
-      const kind = msg.messageKind !== 'text' ? ` [${msg.messageKind}]` : ''
-      console.log(chalk.gray(`[${time}]`) + ` ${chalk.blue(msg.senderNickname || '未知发送者')}:${kind} ${msg.messageStr}`)
-    })
-
-    // Graceful shutdown：Linux 上 systemd/`kill` 用 SIGTERM，Ctrl+C 才是 SIGINT，
-    // 两个都要处理，否则被 systemctl stop 时既没日志也不清理。
-    for (const sig of ['SIGINT', 'SIGTERM'] as const) {
-      process.on(sig, async () => {
-        console.log(chalk.gray(`\n收到 ${sig}，正在停止监听...`))
-        await service.stop()
-        process.exit(0)
-      })
-    }
-
-    await service.startPolling()
-  })
+registerListenCommands(program)
+registerSendCommands(program)
 
 // ==================== report ====================
 program
@@ -5082,9 +2848,6 @@ program
       process.exit(1)
     }
 
-    const { execFile } = await import('child_process')
-    const { promisify } = await import('util')
-    const execFileAsync = promisify(execFile)
     const pkgRoot = resolvePackageRoot()
     const script = join(pkgRoot, 'scripts', 'chat_report.py')
 
@@ -5094,23 +2857,16 @@ program
     if (noAi) args.push('--no-ai')
     if (opts.output) args.push('--output', opts.output)
 
-    try {
-      if (!opts.json) console.log(chalk.cyan('正在生成月报...\n'))
-      const { stdout } = await execFileAsync(getPythonCommand(), args, {
-        timeout: 600_000,
-        maxBuffer: 50 * 1024 * 1024,
-        env: {
-          ...pythonProcessEnv(opts.apiKey),
-          ...(talkers.length > 0 ? { WEFLOW_REPORT_TALKERS: JSON.stringify(talkers) } : {}),
-        },
-      })
-      if (opts.json) console.log(JSON.stringify({ success: true, action: 'report.generate' }))
-      else console.log(stdout)
-    } catch (e: any) {
-      if (opts.json) console.log(JSON.stringify({ success: false, code: 'REPORT_FAILED', error: safeSubprocessError(e, '生成失败') }))
-      else console.error(chalk.red(`\n✗ ${safeSubprocessError(e, '生成失败')}`))
-      process.exit(1)
-    }
+    await runPythonCli(script, args.slice(1), {
+      json: !!opts.json,
+      code: 'REPORT_FAILED',
+      humanLabel: '生成失败',
+      timeoutMs: 600_000,
+      // JSON 模式只回 {success, action}，不把脚本文本塞进机器输出
+      suppressStdout: true,
+      env: { ...(opts.apiKey ? { DEEPSEEK_API_KEY: String(opts.apiKey) } : {}), ...(talkers.length > 0 ? { WEFLOW_REPORT_TALKERS: JSON.stringify(talkers) } : {}) },
+    })
+    if (opts.json) console.log(JSON.stringify({ success: true, action: 'report.generate' }))
   })
 
   // vault init
@@ -5756,20 +3512,16 @@ program
           if (noAi) args.push('--no-ai')
           if (opts.noSummary && !noAi) args.push('--no-summary')
 
-          try {
-            if (!opts.json) console.log(chalk.cyan('\n启动端到端流水线...\n'))
-            const { stdout } = await execFileAsync(getPythonCommand(), args, {
-              timeout: 600_000,
-              maxBuffer: 50 * 1024 * 1024,
-              env: pythonProcessEnv(opts.apiKey),
-            })
-            if (opts.json) console.log(JSON.stringify({ success: true, action: 'pipeline.run' }))
-            else console.log(stdout)
-          } catch (e: any) {
-            if (opts.json) console.log(JSON.stringify({ success: false, code: 'PIPELINE_FAILED', error: safeSubprocessError(e, '流水线失败') }))
-            else console.error(chalk.red(`\n✗ ${safeSubprocessError(e, '流水线失败')}`))
-            process.exit(1)
-          }
+          await runPythonCli(script, args.slice(1), {
+            json: !!opts.json,
+            code: 'PIPELINE_FAILED',
+            humanLabel: '流水线失败',
+            timeoutMs: 600_000,
+            // JSON 模式只回 {success, action}，不把脚本文本塞进机器输出
+            suppressStdout: true,
+            env: opts.apiKey ? { DEEPSEEK_API_KEY: String(opts.apiKey) } : undefined,
+          })
+          if (opts.json) console.log(JSON.stringify({ success: true, action: 'pipeline.run' }))
         })
     )
 
@@ -6067,23 +3819,16 @@ program
           }
           const args = ['--top-k', String(topK), '--line', opts.line]
           if (opts.json) args.push('--json')
-          const { execFile } = await import('child_process')
-          const { promisify } = await import('util')
-          try {
-            const { stdout } = await promisify(execFile)(getPythonCommand(), [script, ...args], {
-              timeout: 120_000,
-              maxBuffer: 5 * 1024 * 1024,
-              env: {
-                ...pythonProcessEnv(opts.apiKey),
-                WEFLOW_VAULT_QUESTION: question,
-              },
-            })
-            console.log(stdout)
-          } catch (error) {
-            if (opts.json) console.log(JSON.stringify({ success: false, code: 'VAULT_RAG_FAILED', error: safeSubprocessError(error) }))
-            else console.error(chalk.red(`\n✗ ${safeSubprocessError(error)}`))
-            process.exit(1)
-          }
+          await runPythonCli(script, args, {
+            json: !!opts.json,
+            code: 'VAULT_RAG_FAILED',
+            humanLabel: '问答失败',
+            timeoutMs: 120_000,
+            env: {
+              ...(opts.apiKey ? { DEEPSEEK_API_KEY: String(opts.apiKey) } : {}),
+              WEFLOW_VAULT_QUESTION: question,
+            },
+          })
         })
     )
 
@@ -6275,25 +4020,20 @@ program
           return
         }
       }
-      const { execFile } = await import('child_process')
-      const { promisify } = await import('util')
-      const execFileAsync = promisify(execFile)
     const pkgRoot = resolvePackageRoot()
       const script = join(pkgRoot, 'scripts', 'generate_review.py')
       const args: string[] = [script, '--engine', opts.engine, '--source', opts.source, '--output', opts.output]
       if (opts.date) args.push('--date', opts.date)
-      try {
-        const { stdout } = await execFileAsync(getPythonCommand(), args, {
-          timeout: 120_000, maxBuffer: 10 * 1024 * 1024,
-          env: pythonProcessEnv(opts.apiKey),
-        })
-        if (opts.json) console.log(JSON.stringify({ success: true, action: 'review.generate' }))
-        else console.log(stdout)
-      } catch (e: any) {
-        if (opts.json) console.log(JSON.stringify({ success: false, code: 'REVIEW_FAILED', error: safeSubprocessError(e) }))
-        else console.error(chalk.red(`\n✗ ${safeSubprocessError(e)}`))
-        process.exit(1)
-      }
+      await runPythonCli(script, args.slice(1), {
+        json: !!opts.json,
+        code: 'REVIEW_FAILED',
+        humanLabel: '生成失败',
+        timeoutMs: 120_000,
+        // JSON 模式只回 {success, action}，不把脚本文本塞进机器输出
+        suppressStdout: true,
+        env: opts.apiKey ? { DEEPSEEK_API_KEY: String(opts.apiKey) } : undefined,
+      })
+      if (opts.json) console.log(JSON.stringify({ success: true, action: 'review.generate' }))
     })
 
   // fav-server
@@ -6366,7 +4106,7 @@ program
         stdio: 'inherit',
         env: pythonProcessEnv(),
       })
-      await new Promise<void>((resolve) => child.on('exit', (code) => {
+      await new Promise<void>((resolve) => child.on('exit', (code: number | null) => {
         if (code !== 0 && code !== null) process.exit(code)
         resolve()
       }))
@@ -6627,19 +4367,12 @@ program
 
   // 辅助函数
   async function runPythonCmd(script: string, args: string[], apiKey?: string, apiKeyVariable = 'DEEPSEEK_API_KEY') {
-    const { execFile } = await import('child_process')
-    const { promisify } = await import('util')
-    const execFileAsync = promisify(execFile)
-    try {
-      const { stdout } = await execFileAsync(getPythonCommand(), [script, ...args], {
-        timeout: 120_000, maxBuffer: 5 * 1024 * 1024,
-        env: pythonProcessEnv(apiKey, apiKeyVariable),
-      })
-      console.log(stdout)
-    } catch (e: any) {
-      console.error(chalk.red(`\n✗ ${safeSubprocessError(e)}`))
-      process.exit(1)
-    }
+    await runPythonCli(script, args, {
+      code: 'PYTHON_COMMAND_FAILED',
+      humanLabel: '执行失败',
+      timeoutMs: 120_000,
+      env: apiKey ? { [apiKeyVariable]: apiKey } : undefined,
+    })
   }
 
   async function getWereadService() {
@@ -6671,9 +4404,6 @@ program
     .option('--yes', '确认执行可能调用云端向量服务的搜索')
     .option('--json', '输出机器可读结果；执行仍需 --yes')
     .action(async (query, opts) => {
-      const { execFile } = await import('child_process')
-      const { promisify } = await import('util')
-      const execFileAsync = promisify(execFile)
     const pkgRoot = resolvePackageRoot()
       const script = join(pkgRoot, 'scripts', 'semantic_search.py')
       const topK = parseCliInteger(opts.topK, 'top-k', 1, 100, opts.json)
@@ -6759,19 +4489,20 @@ program
         ...(opts.fetchMissing ? ['--fetch-missing',
           opts.fetchMissing === true ? '3' : String(opts.fetchMissing)] : []),
         ...(opts.mmr ? ['--mmr'] : [])]
-      try {
-        const { stdout } = await execFileAsync(getPythonCommand(), args, {
-          timeout: 60_000, maxBuffer: 10 * 1024 * 1024,
+        // 超时给足：语义检索要扫 4.8 万页 + 调 embedding，**60 秒根本不够**——
+        // 实测本机冷跑一次要 120 秒以上，60 秒会把它杀在"执行超时或被终止"，
+        // 而用户看到那句话完全不知道是"页面太多/机器慢"。`wiki_lint`（同样扫 4.8 万页）
+        // 和 `search-index` 都已经是 600 秒，唯独这里没跟上（EXP-016 顺手修的）。
+        await runPythonCli('semantic_search.py', args.slice(1), {
+          json: !!opts.json,
+          code: 'SEARCH_FAILED',
+          humanLabel: '搜索失败',
+          timeoutMs: 600_000,
           env: {
-            ...pythonProcessEnv(opts.apiKey, 'DASHSCOPE_API_KEY'),
+            ...(opts.apiKey ? { DASHSCOPE_API_KEY: String(opts.apiKey) } : {}),
             WEFLOW_SEARCH_QUERY: query,
           },
         })
-        console.log(stdout)
-      } catch (e: any) {
-        console.error(chalk.red(`\n✗ ${safeSubprocessError(e, '搜索失败')}`))
-        process.exit(1)
-      }
     })
 
   program
@@ -6804,20 +4535,14 @@ program
           else console.log(chalk.cyan('短语索引预览：全量重建本地 FTS5 索引（含两条线），不联网、不花钱。'))
           return
         }
-        const { execFile } = await import('child_process')
-        const { promisify } = await import('util')
-        const execFileAsync = promisify(execFile)
         const pkgRoot = resolvePackageRoot()
         const script = join(pkgRoot, 'scripts', 'semantic_search.py')
-        try {
-          const { stdout } = await execFileAsync(getPythonCommand(),
-            [script, 'phrase-build', '--line', 'all'],
-            { timeout: 600_000, maxBuffer: 10 * 1024 * 1024, env: pythonProcessEnv() })
-          console.log(opts.json ? stdout.trim() : stdout)
-        } catch (e: any) {
-          console.error(chalk.red(`\n✗ ${safeSubprocessError(e, '建短语索引失败')}`))
-          process.exit(1)
-        }
+        await runPythonCli('semantic_search.py', ['phrase-build', '--line', 'all'], {
+          json: !!opts.json,
+          code: 'PHRASE_BUILD_FAILED',
+          humanLabel: '建短语索引失败',
+          timeoutMs: 600_000,
+        })
         return
       }
       // 窗口的**运行值由这里说了算**：默认值 + 校验 + 透传都在这一处，预览报的就是真跑的那些
@@ -6865,9 +4590,6 @@ program
           return
         }
       }
-      const { execFile } = await import('child_process')
-      const { promisify } = await import('util')
-      const execFileAsync = promisify(execFile)
     const pkgRoot = resolvePackageRoot()
       const script = join(pkgRoot, 'scripts', 'semantic_search.py')
       const args: string[] = [script, 'build', '--days', String(chatDays),
@@ -6882,18 +4604,16 @@ program
                       : [])]
       if (opts.full) args.push('--full')
       if (opts.includeImports) args.push('--include-imports')
-      try {
-        const { stdout } = await execFileAsync(getPythonCommand(), args, {
-          // 30 分钟：全量重建实测要跑二十分钟以上（16k 条 / 1500+ 批），而这里原来给的是 5 分钟 --
-          // 那个值让 `--full` 在真实索引上**从来没跑完过**（超时被杀；且脚本改成了边嵌边落盘之前，
-          // 中途被杀等于连已经嵌好的那部分也一起丢）。
-          timeout: 1_800_000, maxBuffer: 10 * 1024 * 1024,
-          env: pythonProcessEnv(opts.apiKey, 'DASHSCOPE_API_KEY'),
+      {
+        // 30 分钟：全量重建实测要跑二十分钟以上（16k 条 / 1500+ 批），而这里原来给的是 5 分钟 --
+        // 那个值让 `--full` 在真实索引上**从来没跑完过**（超时被杀）。
+        await runPythonCli('semantic_search.py', args.slice(1), {
+          json: !!opts.json,
+          code: 'SEARCH_INDEX_FAILED',
+          humanLabel: '建索引失败',
+          timeoutMs: 1_800_000,
+          env: opts.apiKey ? { DASHSCOPE_API_KEY: String(opts.apiKey) } : undefined,
         })
-        if (opts.json) console.log(stdout.trim())
-        else console.log(stdout)
-      } catch (e: any) {
-        console.error(chalk.red(`\n✗ ${safeSubprocessError(e)}`))
         process.exit(1)
       }
     })
@@ -6911,9 +4631,6 @@ program
     .option('--yes', '确认读取本地知识并发送筛选后的上下文到 AI')
     .option('--json', 'JSON 输出；单次执行仍需 --yes，交互模式不可由机器启动')
     .action(async (question, opts) => {
-      const { execFile, spawn } = await import('child_process')
-      const { promisify } = await import('util')
-      const execFileAsync = promisify(execFile)
     const pkgRoot = resolvePackageRoot()
       const script = join(pkgRoot, 'scripts', 'rag_chat.py')
       const topK = parseCliInteger(opts.topK, 'top-k', 1, 100, opts.json)
@@ -6960,22 +4677,16 @@ program
       if (question) {
         args.push('--top-k', String(topK), '--line', opts.line)
         if (opts.json) args.push('--json')
-        try {
-          const { stdout } = await execFileAsync(getPythonCommand(), args, {
-            timeout: 120_000, maxBuffer: 10 * 1024 * 1024,
-            env: {
-              ...pythonProcessEnv(opts.apiKey),
-              WEFLOW_RAG_QUESTION: question,
-              ...(opts.talker ? { WEFLOW_RAG_TALKER: opts.talker } : {}),
-            },
-          })
-          console.log(stdout)
-        } catch (e: any) {
-          console.error(chalk.red(`\n✗ ${safeSubprocessError(e, '对话失败')}`))
-          process.exit(1)
-        }
+        await runPythonCli(script, args.slice(1), {
+          json: !!opts.json,
+          code: 'CHAT_FAILED',
+          humanLabel: '对话失败',
+          timeoutMs: 120_000,
+          env: { ...(opts.apiKey ? { DEEPSEEK_API_KEY: String(opts.apiKey) } : {}), WEFLOW_RAG_QUESTION: question, ...(opts.talker ? { WEFLOW_RAG_TALKER: opts.talker } : {}) },
+        })
       } else {
         // 交互模式：使用 spawn 保持终端交互
+        const { spawn } = await import('child_process')
         args.push('--interactive', '--top-k', String(topK), '--line', opts.line)
         const child = spawn(getPythonCommand(), args, {
           windowsHide: true,
@@ -6994,21 +4705,12 @@ program
 
   // Helper: run a Python script
   async function runPython(script: string, args: string[], apiKey?: string): Promise<void> {
-    const { execFile } = await import('child_process')
-    const { promisify } = await import('util')
-    const execFileAsync = promisify(execFile)
-    const pkgRoot = resolvePackageRoot()
-    const pyArgs = [join(pkgRoot, script), ...args]
-    try {
-      const { stdout } = await execFileAsync(getPythonCommand(), pyArgs, {
-        timeout: 120_000, maxBuffer: 5 * 1024 * 1024,
-        env: pythonProcessEnv(apiKey),
-      })
-      console.log(stdout)
-    } catch (e: any) {
-      console.error(chalk.red(`\n✗ ${safeSubprocessError(e)}`))
-      process.exit(1)
-    }
+    await runPythonCli(join(resolvePackageRoot(), script), args, {
+      code: 'PYTHON_COMMAND_FAILED',
+      humanLabel: '执行失败',
+      timeoutMs: 120_000,
+      env: apiKey ? { DEEPSEEK_API_KEY: apiKey } : undefined,
+    })
   }
 
   // annual-report
@@ -7060,19 +4762,15 @@ program
       if (opts.skipAi) a.push('--skip-ai')
       if (opts.output) a.push('--output', opts.output)
       if (opts.json) {
-        const { execFile } = await import('child_process')
-        const { promisify } = await import('util')
-        try {
-          await promisify(execFile)(getPythonCommand(), [join(resolvePackageRoot(), 'scripts/annual_report.py'), ...a], {
-            timeout: 120_000,
-            maxBuffer: 5 * 1024 * 1024,
-            env: pythonProcessEnv(opts.apiKey),
-          })
-          console.log(JSON.stringify({ success: true, action: 'annual-report.generate', year: reportYear }))
-        } catch (error) {
-          console.log(JSON.stringify({ success: false, code: 'ANNUAL_REPORT_FAILED', error: safeSubprocessError(error) }))
-          process.exit(1)
-        }
+        await runPythonCli(join(resolvePackageRoot(), 'scripts/annual_report.py'), a, {
+          json: true,
+          code: 'ANNUAL_REPORT_FAILED',
+          humanLabel: '生成失败',
+          timeoutMs: 120_000,
+          suppressStdout: true,
+          env: opts.apiKey ? { DEEPSEEK_API_KEY: String(opts.apiKey) } : undefined,
+        })
+        console.log(JSON.stringify({ success: true, action: 'annual-report.generate', year: reportYear }))
       } else {
         await runPython('scripts/annual_report.py', a, opts.apiKey)
       }
@@ -7100,7 +4798,6 @@ program
       const { execFile } = await import('child_process')
       const { promisify } = await import('util')
       const { readFileSync } = await import('fs')
-      const execFileAsync = promisify(execFile)
       const pkgRoot = resolvePackageRoot()
       const decideScript = join(pkgRoot, 'scripts', 'decide.py')
 
@@ -7158,23 +4855,14 @@ program
         }
       }
 
-      try {
-        const { stdout } = await execFileAsync(getPythonCommand(), args, {
-          timeout: 120_000, maxBuffer: 10 * 1024 * 1024,
-          env: pythonProcessEnv(),
-        })
-        process.stdout.write(stdout)
-      } catch (error) {
-        const payload = (error as { stdout?: string }).stdout
-        if (payload && payload.trim()) {
-          // 脚本自己已经给出了结构化的失败，原样透传比自己编一个更有用。
-          process.stdout.write(payload)
-        } else {
-          console.log(JSON.stringify({ success: false, code: 'DECIDE_FAILED',
-            action: 'decide', error: safeSubprocessError(error) }))
-        }
-        process.exit(1)
-      }
+      await runPythonCli('decide.py', args.slice(1), {
+        json: !!opts.json,
+        code: 'DECIDE_FAILED',
+        humanLabel: '判断失败',
+        timeoutMs: 120_000,
+        // 脚本失败时会自己给结构化 JSON，原样透传（比自己编一个更有用）
+        passthroughOnFailure: true,
+      })
     })
 
   // awaiting —— 谁在等我回话。读本地聊天并把正文发给决策模型，所以照 search 的规矩：
@@ -7190,9 +4878,6 @@ program
     .option('--yes', '确认把聊天正文发送到已配置的决策模型服务')
     .option('--json', '输出机器可读结果；执行仍需 --yes')
     .action(async (opts) => {
-      const { execFile } = await import('child_process')
-      const { promisify } = await import('util')
-      const execFileAsync = promisify(execFile)
       const pkgRoot = resolvePackageRoot()
       const script = join(pkgRoot, 'scripts', 'reply_debt.py')
       const days = parseCliInteger(opts.days, 'days', 1, 3650, opts.json)
@@ -7226,20 +4911,12 @@ program
         }
       }
 
-      try {
-        const { stdout } = await execFileAsync(getPythonCommand(), args, {
-          timeout: 600_000, maxBuffer: 50 * 1024 * 1024,
-          env: pythonProcessEnv(),
-        })
-        process.stdout.write(stdout)
-      } catch (error) {
-        if (opts.json) {
-          console.log(JSON.stringify({ success: false, code: 'AWAITING_FAILED', action: 'reply-debt.scan', error: safeSubprocessError(error) }))
-        } else {
-          console.error(chalk.red(`\n✗ ${safeSubprocessError(error)}`))
-        }
-        process.exit(1)
-      }
+      await runPythonCli(script, args.slice(1), {
+        json: !!opts.json,
+        code: 'AWAITING_FAILED',
+        humanLabel: '扫描失败',
+        timeoutMs: 600_000,
+      })
     })
 
   // draft：判断在前、起草在后、**绝不发送**
@@ -7256,9 +4933,6 @@ program
     .option('--yes', '确认把这段对话发送到判断模型与生成模型')
     .option('--json', '输出机器可读结果；执行仍需 --yes')
     .action(async (talker: string, opts) => {
-      const { execFile } = await import('child_process')
-      const { promisify } = await import('util')
-      const execFileAsync = promisify(execFile)
       // **用法错误先报**，而且都在调模型之前报：`--send` 少了 `--pick` 是"你没说发哪条"，
       // `--pick 9` 而只有 3 条是"那条根本不存在" —— 两者都不该先问一遍"要不要把对话发给云端模型"、
       // 更不该先花掉模型调用再拒绝。
@@ -7313,16 +4987,10 @@ program
         // 候选，"预览某一条会发什么"这件事本身不成立。所以这里只报"会发多少字符给哪两个模型"
         // （脚本的 dry-run 本来就报这个），并把话说清楚，而不是假装预览了一条。
         if (opts.dryRun) {
-          try {
-            const { stdout } = await execFileAsync(getPythonCommand(),
-              [script, '--talker', String(talker), '--count', String(count), '--dry-run',
-               ...(opts.json ? ['--json'] : [])],
-              { timeout: 120_000, maxBuffer: 20 * 1024 * 1024, env: pythonProcessEnv() })
-            process.stdout.write(stdout)
-          } catch (error) {
-            console.error(chalk.red(`\n✗ ${safeSubprocessError(error, '预览失败')}`))
-            process.exit(1)
-          }
+          await runPythonCli(script,
+            ['--talker', String(talker), '--count', String(count), '--dry-run',
+             ...(opts.json ? ['--json'] : [])],
+            { code: 'DRAFT_PREVIEW_FAILED', humanLabel: '预览失败', timeoutMs: 120_000 })
           if (!opts.json) {
             console.log(chalk.gray('\n候选要由模型产出来，所以 --dry-run 下没有候选可挑。'
               + '要预览"发第几条"：先起草一次（会调用模型），再用 --pick N --send。\n'))
@@ -7334,12 +5002,12 @@ program
         const pickArgs = [script, '--talker', String(talker), '--count', String(count), '--json',
                           ...(confirmed ? ['--yes'] : []),
                           ...(opts.gateCommitment ? ['--gate-commitment'] : [])]
-        let drafts: Array<{ text: string }> = []
-        try {
-          const { stdout } = await execFileAsync(getPythonCommand(), pickArgs, {
-            timeout: 300_000, maxBuffer: 50 * 1024 * 1024, env: pythonProcessEnv(),
-          })
-          const parsed = JSON.parse(stdout)
+        let drafts: Array<{ text?: string; [key: string]: unknown }> = []
+        {
+          const parsed = await runPythonCliJson<DraftReplyResult>(script,
+            pickArgs.slice(1),
+            { code: 'DRAFT_FAILED', humanLabel: '起草失败', timeoutMs: 300_000 })
+          if (!parsed) return
           if (parsed.gate === 'refused') {
             // **不起草就不发**：那道闸（涉钱/风险高）拒绝时压根没有候选，这里也不能凭空发点什么
             const message = `这次不起草：${parsed.reason || '判断层拒绝了'}`
@@ -7351,11 +5019,6 @@ program
             process.exit(1)
           }
           drafts = parsed.drafts || []
-        } catch (error) {
-          const message = safeSubprocessError(error, '起草失败')
-          if (opts.json) console.log(JSON.stringify({ success: false, code: 'DRAFT_FAILED', error: message }))
-          else console.error(chalk.red(`\n✗ ${message}`))
-          process.exit(1)
         }
         const chosen = drafts[pick - 1]
         if (!chosen) {
@@ -7393,10 +5056,13 @@ program
           else console.log(chalk.red(`\n❌ ${policy.error}`))
           process.exit(1)
         }
+        // 脚本给的 `text` 现在在类型上是可空的（`DraftReplyResult.drafts[].text?`）；
+        // 真走到这里必然有正文（`!chosen` 与空候选的分支都在上面 return 了），兜底成空串即可。
+        const chosenText = String(chosen.text ?? '')
         const attempt = {
           wxid, displayName, kind: 'text' as const,
-          preview: chosen.text.slice(0, 80) + (chosen.text.length > 80 ? '...' : ''),
-          text: chosen.text,
+          preview: chosenText.slice(0, 80) + (chosenText.length > 80 ? '...' : ''),
+          text: chosenText,
         }
         const decision = authorizeOutbound(attempt, policy)
         if (!decision.ok) {
@@ -7451,20 +5117,9 @@ program
                     // dry-run 交给脚本自己报数（它才知道这段对话有多少字符），这一步只读本地、零出境
                     ...(opts.dryRun ? ['--dry-run'] : [])]
 
-      try {
-        const { stdout } = await execFileAsync(getPythonCommand(), args, {
-          timeout: 300_000, maxBuffer: 50 * 1024 * 1024,
-          env: pythonProcessEnv(),
-        })
-        process.stdout.write(stdout)
-      } catch (error) {
-        if (opts.json) {
-          console.log(JSON.stringify({ success: false, code: 'DRAFT_FAILED', action: 'draft-reply', error: safeSubprocessError(error) }))
-        } else {
-          console.error(chalk.red(`\n✗ ${safeSubprocessError(error)}`))
-        }
-        process.exit(1)
-      }
+      await runPythonCli(script, args.slice(1), {
+        json: !!opts.json, code: 'DRAFT_FAILED', humanLabel: '起草失败', timeoutMs: 300_000,
+      })
     })
 
   // wiki graph：把概念图谱导成一张**自包含**的 3D 页面（全本地：只读 Vault、不联网、不调用模型）
@@ -7486,9 +5141,6 @@ program
       .option('--open', '生成后用默认浏览器打开它')
       .option('--json', '输出机器可读结果')
       .action(async (opts) => {
-        const { execFile } = await import('child_process')
-        const { promisify } = await import('util')
-        const execFileAsync = promisify(execFile)
         // 2D 与 3D 是**两个入口脚本**：图怎么建共用（graph_2d 直接 import graph_3d），
         // 换的是布局维度与渲染器 —— 两套渲染器塞一个文件就没人看得完了。
         const script = join(resolvePackageRoot(), 'scripts', opts.flat ? 'graph_2d.py' : 'graph_3d.py')
@@ -7505,28 +5157,22 @@ program
                       ...(opts.line ? ['--line', opts.line] : []),
                       ...(opts.dryRun ? ['--dry-run'] : []),
                       '--json']
-        try {
-          const { stdout } = await execFileAsync(getPythonCommand(), args, {
-            timeout: 900_000, maxBuffer: 64 * 1024 * 1024, env: pythonProcessEnv(),
-          })
-          const body = JSON.parse(stdout.slice(stdout.indexOf('{')))
-          if (opts.json) {
-            console.log(JSON.stringify(body))
-          } else if (body.dryRun) {
-            console.log(`概念 ${body.nodes} 个、链接 ${body.links} 条（--dry-run：没有写文件）`)
-          } else {
-            console.log(chalk.green(`✓ 已生成 ${body.out}`))
-            console.log(chalk.gray(`  概念 ${body.nodes} / 链接 ${body.links} / ${body.mb} MB · ${opts.flat ? '2D' : '3D'} · 双击就能逛，不需要服务器`))
-          }
-          if (!opts.dryRun && opts.open && body.out) await openLocalUrl(body.out)
-        } catch (error) {
-          if (opts.json) {
-            console.log(JSON.stringify({ success: false, code: 'GRAPH_FAILED', action: 'graph-3d', error: safeSubprocessError(error) }))
-          } else {
-            console.error(chalk.red(`\n✗ ${safeSubprocessError(error)}`))
-          }
-          process.exit(1)
+        const body = await runPythonCliJson<GraphResult>('graph_2d.py', args.slice(1), {
+          json: !!opts.json,
+          code: 'GRAPH_FAILED',
+          humanLabel: '生成失败',
+          timeoutMs: 900_000,
+        })
+        if (!body) return
+        if (opts.json) {
+          console.log(JSON.stringify(body))
+        } else if (body.dryRun) {
+          console.log(`概念 ${body.nodes} 个、链接 ${body.links} 条（--dry-run：没有写文件）`)
+        } else {
+          console.log(chalk.green(`✓ 已生成 ${body.out}`))
+          console.log(chalk.gray(`  概念 ${body.nodes} / 链接 ${body.links} / ${body.mb} MB · ${opts.flat ? '2D' : '3D'} · 双击就能逛，不需要服务器`))
         }
+        if (!opts.dryRun && opts.open && body.out) await openLocalUrl(body.out)
       })
   )
 
@@ -7540,39 +5186,20 @@ program
       .option('--dir <dirs...>', '概念页目录（可重复；不传则体检清单里的全部线）')
       .option('--json', '输出机器可读结果')
       .action(async (opts) => {
-        const { execFile } = await import('child_process')
-        const { promisify } = await import('util')
-        const execFileAsync = promisify(execFile)
-        const script = join(resolvePackageRoot(), 'scripts', 'wiki_lint.py')
         const dirs = Array.isArray(opts.dir) ? opts.dir : (opts.dir ? [opts.dir] : [])
-        const args = [script, ...dirs.flatMap((d: string) => ['--dir', String(d)]),
+        const args = [...dirs.flatMap((d: string) => ['--dir', String(d)]),
           ...(opts.json ? ['--json'] : [])]
         // 超时给足：实测 4.8 万页冷缓存要 101.7 秒（2026-11-11，真实 vault），
         // 原来的 120 秒只够"刚好跑完"，再大一点或磁盘慢一点就会变成"执行超时或被终止"——
         // 而用户看到的那句话完全没提示"是页面太多"，只会以为功能坏了。
         const LINT_TIMEOUT_MS = 600_000
-        try {
-          const { stdout } = await execFileAsync(getPythonCommand(), args, {
-            timeout: LINT_TIMEOUT_MS, maxBuffer: 20 * 1024 * 1024, env: pythonProcessEnv(),
-          })
-          process.stdout.write(stdout)
-        } catch (error: any) {
-          const timedOut = error?.killed === true || error?.signal === 'SIGTERM'
-          const hint = timedOut
-            ? `\n  可能是页面太多（超过 ${Math.round(LINT_TIMEOUT_MS / 1000)} 秒）。`
-              + '先用 --dir 缩小到某一个目录再试；\n  或直接跑脚本看进度：python scripts/wiki_lint.py --dir <目录>'
-            : ''
-          if (opts.json) {
-            console.log(JSON.stringify({
-              success: false, code: timedOut ? 'WIKI_LINT_TIMEOUT' : 'WIKI_LINT_FAILED',
-              error: safeSubprocessError(error),
-            }))
-          } else {
-            console.error(chalk.red(`
-✗ ${safeSubprocessError(error)}${hint}`))
-          }
-          process.exit(1)
-        }
+        // 超时给足：实测 4.8 万页冷缓存要 101.7 秒；超时提示由适配器统一给出。
+        await runPythonCli('wiki_lint.py', args, {
+          json: !!opts.json,
+          code: 'WIKI_LINT_FAILED',
+          humanLabel: '体检失败',
+          timeoutMs: LINT_TIMEOUT_MS,
+        })
       }))
 
   // chat-notes：把会话整理成知识卡，喂给 wiki compile 聚成概念页
@@ -7588,11 +5215,6 @@ program
             '把缺转写的语音**本机**识别掉再产卡（本地 whisper，慢、吃 CPU、不出网；配合 --dry-run 就是只补转写、不调模型）')
     .option('--json', '输出机器可读结果；执行仍需 --yes')
     .action(async (opts) => {
-      const { execFile } = await import('child_process')
-      const { promisify } = await import('util')
-      const execFileAsync = promisify(execFile)
-      const pkgRoot = resolvePackageRoot()
-      const script = join(pkgRoot, 'scripts', 'chat_notes.py')
       const days = parseCliInteger(opts.days, 'days', 1, 3650, opts.json)
       const limit = parseCliInteger(opts.limit, 'limit', 1, 200, opts.json)
       requireCliChoice(opts.source, ['wechat', 'qq', 'all'], 'source', opts.json)
@@ -7620,26 +5242,18 @@ program
           return
         }
       }
-      const args = [script, '--days', String(days), '--limit', String(limit),
+      const args = ['--days', String(days), '--limit', String(limit),
                     '--source', String(opts.source),
                     ...(confirmed ? ['--yes'] : []),
                     ...(opts.transcribeVoice ? ['--transcribe-voice'] : []),
                     ...(opts.json ? ['--json'] : []),
                     ...(opts.dryRun ? ['--dry-run'] : [])]
-      try {
-        const { stdout } = await execFileAsync(getPythonCommand(), args, {
-          timeout: 900_000, maxBuffer: 50 * 1024 * 1024,
-          env: pythonProcessEnv(),
-        })
-        process.stdout.write(stdout)
-      } catch (error) {
-        if (opts.json) {
-          console.log(JSON.stringify({ success: false, code: 'CHAT_NOTES_FAILED', action: 'chat-notes', error: safeSubprocessError(error) }))
-        } else {
-          console.error(chalk.red(`\n✗ ${safeSubprocessError(error)}`))
-        }
-        process.exit(1)
-      }
+      await runPythonCli('chat_notes.py', args, {
+        json: !!opts.json,
+        code: 'CHAT_NOTES_FAILED',
+        humanLabel: '生成失败',
+        timeoutMs: 900_000,
+      })
     })
 
   // user-notes：读你自己写的笔记（第四条来源，也是唯一读"人写的东西"的一条）
@@ -7653,10 +5267,6 @@ program
     .option('--yes', '确认把笔记发给生成模型')
     .option('--json', '输出机器可读结果；执行仍需 --yes')
     .action(async (opts) => {
-      const { execFile } = await import('child_process')
-      const { promisify } = await import('util')
-      const execFileAsync = promisify(execFile)
-      const script = join(resolvePackageRoot(), 'scripts', 'user_notes.py')
       const limit = parseCliInteger(opts.limit, 'limit', 1, 500, opts.json)
       let confirmed = !!opts.yes
       if (!opts.dryRun && !confirmed) {
@@ -7682,26 +5292,15 @@ program
           return
         }
       }
-      const args = [script, '--limit', String(limit), '--vault', String(opts.vault),
+      const args = ['--limit', String(limit), '--vault', String(opts.vault),
                     ...(opts.refresh ? ['--refresh'] : []),
                     ...(confirmed ? ['--yes'] : []),
                     ...(opts.json ? ['--json'] : []),
                     ...(opts.dryRun ? ['--dry-run'] : [])]
-      try {
-        const { stdout } = await execFileAsync(getPythonCommand(), args, {
-          timeout: 1_800_000, maxBuffer: 50 * 1024 * 1024,
-          env: pythonProcessEnv(),
-        })
-        process.stdout.write(stdout)
-      } catch (error) {
-        if (opts.json) {
-          console.log(JSON.stringify({ success: false, code: 'USER_NOTES_FAILED', action: 'user-notes',
-            error: safeSubprocessError(error), detail: String((error as any)?.stdout || '').slice(0, 2000) }))
-        } else {
-          console.error(chalk.red(`\n✗ ${safeSubprocessError(error)}`))
-        }
-        process.exit(1)
-      }
+      await runPythonCli('user_notes.py', args, {
+        json: !!opts.json, code: 'USER_NOTES_FAILED', humanLabel: '生成失败',
+        timeoutMs: 1_800_000, detailStdout: true,
+      })
     })
 
   // fav-notes：把微信收藏里的文章变成知识卡（第三条来源）
@@ -7714,10 +5313,6 @@ program
     .option('--yes', '确认把收藏的正文发给生成模型')
     .option('--json', '输出机器可读结果；执行仍需 --yes')
     .action(async (opts) => {
-      const { execFile } = await import('child_process')
-      const { promisify } = await import('util')
-      const execFileAsync = promisify(execFile)
-      const script = join(resolvePackageRoot(), 'scripts', 'fav_notes.py')
       const limit = parseCliInteger(opts.limit, 'limit', 1, 500, opts.json)
       // 与另外两条线同一条纪律：**「确认过了」只用一个变量**，参数在确认之后才拼
       let confirmed = !!opts.yes
@@ -7744,26 +5339,15 @@ program
           return
         }
       }
-      const args = [script, '--limit', String(limit),
+      const args = ['--limit', String(limit),
                     ...(opts.refresh ? ['--refresh'] : []),
                     ...(confirmed ? ['--yes'] : []),
                     ...(opts.json ? ['--json'] : []),
                     ...(opts.dryRun ? ['--dry-run'] : [])]
-      try {
-        const { stdout } = await execFileAsync(getPythonCommand(), args, {
-          timeout: 1_800_000, maxBuffer: 50 * 1024 * 1024,
-          env: pythonProcessEnv(),
-        })
-        process.stdout.write(stdout)
-      } catch (error) {
-        if (opts.json) {
-          console.log(JSON.stringify({ success: false, code: 'FAV_NOTES_FAILED', action: 'fav-notes',
-            error: safeSubprocessError(error), detail: String((error as any)?.stdout || '').slice(0, 2000) }))
-        } else {
-          console.error(chalk.red(`\n✗ ${safeSubprocessError(error)}`))
-        }
-        process.exit(1)
-      }
+      await runPythonCli('fav_notes.py', args, {
+        json: !!opts.json, code: 'FAV_NOTES_FAILED', humanLabel: '生成失败',
+        timeoutMs: 1_800_000, detailStdout: true,
+      })
     })
 
   // article-notes：从文章笔记里提炼概念，喂给 wiki compile
@@ -7782,11 +5366,6 @@ program
     .option('--yes', '确认把文章发给生成模型')
     .option('--json', '输出机器可读结果；执行仍需 --yes')
     .action(async (opts) => {
-      const { execFile } = await import('child_process')
-      const { promisify } = await import('util')
-      const execFileAsync = promisify(execFile)
-      const pkgRoot = resolvePackageRoot()
-      const script = join(pkgRoot, 'scripts', 'article_notes.py')
       const limit = parseCliInteger(opts.limit, 'limit', 1, 5000, opts.json)
       // 主题筛选：这一步是**纯花钱的**（一篇一次调用），而实测主题分布是新闻 57% /
       // AI 28% / 学术 13%，所以"只做 AI"是省掉一半以上花费的那个开关。它必须出现在
@@ -7820,7 +5399,7 @@ program
           return
         }
       }
-      const args = [script, '--source', String(opts.source), '--limit', String(limit),
+      const args = ['--source', String(opts.source), '--limit', String(limit),
                     ...(opts.since ? ['--since', String(opts.since)] : []),
                     ...(opts.until ? ['--until', String(opts.until)] : []),
                     ...(topics.length ? ['--topic', topics.join(',')] : []),
@@ -7829,20 +5408,12 @@ program
                     ...(confirmed ? ['--yes'] : []),
                     ...(opts.json ? ['--json'] : []),
                     ...(opts.dryRun ? ['--dry-run'] : [])]
-      try {
-        const { stdout } = await execFileAsync(getPythonCommand(), args, {
-          timeout: 1_800_000, maxBuffer: 50 * 1024 * 1024,
-          env: pythonProcessEnv(),
-        })
-        process.stdout.write(stdout)
-      } catch (error) {
-        if (opts.json) {
-          console.log(JSON.stringify({ success: false, code: 'ARTICLE_NOTES_FAILED', action: 'article-notes', error: safeSubprocessError(error) }))
-        } else {
-          console.error(chalk.red(`\n✗ ${safeSubprocessError(error)}`))
-        }
-        process.exit(1)
-      }
+      await runPythonCli('article_notes.py', args, {
+        json: !!opts.json,
+        code: 'ARTICLE_NOTES_FAILED',
+        humanLabel: '生成失败',
+        timeoutMs: 1_800_000,
+      })
     })
 
   // pdf-notes：PDF → 本机 OCR → 摘要与概念，喂给 wiki compile
@@ -7867,11 +5438,6 @@ program
     .option('--yes', '确认把 PDF 文字发给生成模型')
     .option('--json', '输出机器可读结果；执行仍需 --yes')
     .action(async (opts) => {
-      const { execFile } = await import('child_process')
-      const { promisify } = await import('util')
-      const execFileAsync = promisify(execFile)
-      const pkgRoot = resolvePackageRoot()
-      const script = join(pkgRoot, 'scripts', 'pdf_notes.py')
       const limit = parseCliInteger(opts.limit, 'limit', 1, 5000, opts.json)
       // 与其它几条线同一条纪律：**"确认过了"只用一个变量**，参数在确认之后才拼。
       // 这条线多一句提示：PDF 的**文字**会出境（PDF 本身不出境，本机 OCR）。
@@ -7900,8 +5466,7 @@ program
           return
         }
       }
-      const args = [script,
-                    ...(opts.pdf ? ['--pdf', String(opts.pdf)] : []),
+      const args = [...(opts.pdf ? ['--pdf', String(opts.pdf)] : []),
                     ...(opts.dir ? ['--dir', String(opts.dir)] : []),
                     ...(opts.fromChat ? ['--from-chat'] : []),
                     '--ocr-root', String(opts.ocrRoot),
@@ -7917,30 +5482,12 @@ program
                     ...(confirmed ? ['--yes'] : []),
                     ...(opts.json ? ['--json'] : []),
                     ...(opts.dryRun ? ['--dry-run'] : [])]
-      try {
-        const { stdout } = await execFileAsync(getPythonCommand(), args, {
-          timeout: 7_200_000, maxBuffer: 50 * 1024 * 1024,
-          env: pythonProcessEnv(),
-        })
-        process.stdout.write(stdout)
-      } catch (error) {
-        // 脚本自己在 `--json` 下会打印一条**结构化**错误（没找到 PDF、OCR 引擎缺失…）。
-        // 直接透出它，比一句"子进程执行失败"有用得多——那正是这个命令最需要说清的两件事。
-        const raw = String((error as { stdout?: unknown }).stdout ?? '').trim()
-        const parsed = (() => {
-          if (!raw) return null
-          try { return JSON.parse(raw) as { success?: boolean; error?: string } } catch { return null }
-        })()
-        if (opts.json) {
-          console.log(parsed
-            ? JSON.stringify({ ...parsed, code: 'PDF_NOTES_FAILED', action: 'pdf-notes' })
-            : JSON.stringify({ success: false, code: 'PDF_NOTES_FAILED', action: 'pdf-notes', error: safeSubprocessError(error) }))
-        } else {
-          const message = parsed?.error || safeSubprocessError(error)
-          console.error(chalk.red(`\n✗ ${message}`))
-        }
-        process.exit(1)
-      }
+      // 脚本自己在 `--json` 下会打印一条**结构化**错误（没找到 PDF、OCR 引擎缺失…），
+      // 适配器的 detailStdout 会把那段 stdout 带进信封，比"子进程执行失败"有用得多。
+      await runPythonCli('pdf_notes.py', args, {
+        json: !!opts.json, code: 'PDF_NOTES_FAILED', humanLabel: '生成失败',
+        timeoutMs: 7_200_000, detailStdout: true,
+      })
     })
 
   // todos
@@ -8261,11 +5808,6 @@ program
 const dailyFavoritesCmd = new Command('favorites')
   .description('同步或调整日报阅读器中的本地收藏')
 
-const defaultDailyDate = () => {
-  const now = new Date()
-  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`
-}
-
 const runDailyFavorites = async (
   date: string,
   root: string,
@@ -8341,593 +5883,9 @@ dailyFavoritesCmd
 
 program.commands.find(c => c.name() === 'daily')?.addCommand(dailyFavoritesCmd)
 
-// ==================== skill (本机技能包) ====================
-// 技能就是磁盘上的 `SKILL.md`，所以这里**没有安装/卸载**：读、看、体检三件事。
-// 体检（`check`）是最有用的一个 —— 它把"读不出来""不合规范""跨目录撞名"这些
-// 平时完全静默的问题一次报出来（少一个技能不会报错，只会少一个技能）。
-const skillCmd = program
-  .command('skill')
-  .description('本机技能包（SKILL.md）：列出、查看、体检')
+registerSkillCommands(program)
 
-skillCmd
-  .command('list')
-  .description('列出扫描到的技能')
-  .option('--query <q>', '按关键词过滤（匹配 id、名称、说明、触发词）')
-  .option('--json', 'JSON 输出')
-  .action((opts) => {
-    const scan = scanSkills()
-    const disabled = disabledIds()
-    const q = String(opts.query || '').trim().toLowerCase()
-    const rows = scan.skills.filter(s => !q
-      || [s.id, s.name, s.description, ...s.triggers].some(x => String(x).toLowerCase().includes(q)))
-      .map(s => ({
-        id: s.id,
-        name: s.name,
-        description: s.description,
-        version: s.version,
-        state: skillState(s, disabled),
-        notes: s.notes,
-        // **不给路径**：这是机器输出，路径只有在用户明确要 `show` 时才出现
-      }))
-    if (opts.json) {
-      console.log(JSON.stringify({
-        success: true,
-        roots: skillRoots(),
-        missingRoots: scan.missingRoots,
-        total: rows.length,
-        skills: rows,
-      }))
-      return
-    }
-    if (!rows.length) {
-      console.log(chalk.gray(scan.skills.length ? `没有匹配「${opts.query}」的技能` : '没有扫描到技能'))
-      console.log(chalk.gray(`技能目录：${skillRoots().join('、')}`))
-      for (const dir of scan.missingRoots) console.log(chalk.gray(`  （不存在：${dir}）`))
-      return
-    }
-    for (const r of rows) {
-      const tag = r.state === 'disabled' ? chalk.gray('[已禁用] ') : ''
-      console.log(`${tag}${chalk.cyan(r.id)}${r.version ? chalk.gray(' v' + r.version) : ''}  ${r.name}`)
-      if (r.description) console.log(chalk.gray(`    ${condenseForCatalogue(r.description, 140)}`))
-      for (const n of r.notes) console.log(chalk.yellow(`    ⚠ ${n}`))
-    }
-    console.log(chalk.gray(`\n共 ${rows.length} 个。正文：weflow-cli skill show <id>`))
-  })
-
-skillCmd
-  .command('show')
-  .argument('<id>', '技能 id')
-  .description('打印一个技能的 SKILL.md 正文')
-  .option('--json', 'JSON 输出')
-  .action((id, opts) => {
-    const body = readSkillBody(id)
-    if (!body.ok) {
-      if (opts.json) {
-        console.log(JSON.stringify({ success: false, code: 'SKILL_NOT_READABLE', error: body.text }))
-        process.exit(1)
-      }
-      console.log(chalk.red(body.text))
-      return
-    }
-    if (opts.json) {
-      const scan = scanSkills()
-      const info = scan.skills.find(s => s.id === id)
-      console.log(JSON.stringify({
-        success: true,
-        id,
-        name: info?.name ?? id,
-        version: info?.version ?? '',
-        truncated: !!body.truncated,
-        body: body.text,
-      }))
-      return
-    }
-    console.log(body.text)
-  })
-
-skillCmd
-  .command('check')
-  .description('体检：不可读的 SKILL.md、跨目录同名、非规范 id、被禁用的技能')
-  .option('--json', 'JSON 输出')
-  .action((opts) => {
-    const scan = scanSkills()
-    const disabled = disabledIds()
-    const disabledRows = scan.skills.filter(s => skillState(s, disabled) === 'disabled').map(s => s.id)
-    const warned = scan.skills.filter(s => s.notes.length).map(s => ({ id: s.id, notes: s.notes }))
-    const payload = {
-      success: true,
-      roots: skillRoots(),
-      missingRoots: scan.missingRoots,
-      total: scan.skills.length,
-      unreadable: scan.unreadable,
-      conflicts: scan.conflicts,
-      warned,
-      disabled: disabledRows,
-    }
-    if (opts.json) {
-      console.log(JSON.stringify(payload))
-      // 不可读 = 真出事了（有文件却读不出来），体检失败；警告与冲突只提示，不算失败
-      if (scan.unreadable.length) process.exit(1)
-      return
-    }
-    console.log(`技能目录：${skillRoots().join('、')}`)
-    for (const dir of scan.missingRoots) console.log(chalk.gray(`  不存在：${dir}`))
-    console.log(`扫描到 ${scan.skills.length} 个技能`)
-    if (scan.unreadable.length) {
-      console.log(chalk.red(`\n不可读 ${scan.unreadable.length} 个：`))
-      for (const u of scan.unreadable) console.log(chalk.red(`  ✗ ${u.file}\n    ${u.reason}`))
-    }
-    if (scan.conflicts.length) {
-      console.log(chalk.yellow(`\n跨目录同名 ${scan.conflicts.length} 个（靠前的目录胜出，不会覆盖）：`))
-      for (const c of scan.conflicts) console.log(chalk.yellow(`  ! ${c.id}\n    用：${c.winner}\n    忽略：${c.loser}`))
-    }
-    if (warned.length) {
-      console.log(chalk.yellow(`\n有提醒的 ${warned.length} 个：`))
-      for (const w of warned) for (const n of w.notes) console.log(chalk.yellow(`  · ${w.id}：${n}`))
-    }
-    if (disabledRows.length) console.log(chalk.gray(`\n已禁用：${disabledRows.join('、')}`))
-    if (!scan.unreadable.length && !scan.conflicts.length) console.log(chalk.green('\n没有不可读或撞名的技能'))
-  })
-
-// ==================== scene (会话场景) ====================
-const pluginCmd = program
-  .command('plugin')
-  .description('MCP 工具插件：把外部 MCP server 的工具并进本项目的工具面（进程外运行，默认每次调用需确认）')
-
-/** 三个动作共用的失败出口：`--json` 时给机器看的错误码，否则给人看的一句话。 */
-function pluginFail(error: unknown, json?: boolean): never {
-  const message = error instanceof Error ? error.message : String(error)
-  if (json) console.log(JSON.stringify({ success: false, error: message }))
-  else console.error(chalk.red(message))
-  process.exit(1)
-}
-
-pluginCmd
-  .command('list')
-  .description('列出已注册的插件')
-  .option('--json', 'JSON 输出')
-  .action((opts) => {
-    // **默认不打印插件目录路径**：机器输出里给路径会把本机用户名带进日志/issue。
-    const rows = listPlugins().map(p => ({
-      id: p.id,
-      name: p.manifest.name,
-      version: p.manifest.version,
-      kind: p.manifest.kind,
-      enabled: p.enabled,
-      trusted: p.trusted,
-      network: p.manifest.permissions?.network === true,
-      description: p.manifest.description || '',
-    }))
-    if (opts.json) {
-      console.log(JSON.stringify({ success: true, total: rows.length, plugins: rows }))
-      return
-    }
-    if (!rows.length) {
-      console.log(chalk.gray('还没有注册任何插件'))
-      console.log(chalk.gray('装一个：weflow-cli plugin add <插件目录>'))
-      return
-    }
-    for (const r of rows) {
-      const flags = [
-        r.kind === 'knowledge-source' ? '知识源' : '',
-        r.enabled ? '' : '已禁用',
-        r.trusted ? '已信任' : '需确认',
-        r.network ? '声明联网' : '',
-      ].filter(Boolean).join(' · ')
-      console.log(`${chalk.cyan(r.id)} v${r.version}  ${r.name}${flags ? chalk.gray('  [' + flags + ']') : ''}`)
-      if (r.description) console.log(chalk.gray(`    ${r.description.slice(0, 100)}`))
-    }
-  })
-
-pluginCmd
-  .command('add <dir>')
-  .description('注册一个插件目录（该目录里要有 weflow-plugin.json）')
-  .option('--json', 'JSON 输出')
-  .action((dir, opts) => {
-    try {
-      const record = addPlugin(dir)
-      if (opts.json) {
-        console.log(JSON.stringify({ success: true, id: record.id, name: record.manifest.name, enabled: true, trusted: false }))
-        return
-      }
-      console.log(`${chalk.green('已注册')} ${chalk.cyan(record.id)} ${record.manifest.name}`)
-      console.log(chalk.gray('未信任状态：调用它的工具需要带 confirm: true。检查它能不能起来：weflow-cli plugin doctor'))
-    } catch (e) {
-      pluginFail(e, opts.json)
-    }
-  })
-
-pluginCmd
-  .command('remove <id>')
-  .description('从注册表移除一个插件（不删插件目录本身）')
-  .option('--yes', '跳过确认')
-  .option('--json', 'JSON 输出')
-  .action(async (id, opts) => {
-    try {
-      if (!opts.yes) {
-        if (opts.json) {
-          console.log(JSON.stringify({
-            success: false,
-            code: 'CONFIRMATION_REQUIRED',
-            error: '这是本机注册表的写操作：先确认，再加 --yes 执行',
-          }))
-          process.exit(1)
-        }
-        const { confirmed } = await inquirer.prompt([{
-          type: 'confirm',
-          name: 'confirmed',
-          message: `从注册表移除插件 ${id}？（插件目录不会被删除）`,
-          default: false,
-        }])
-        if (!confirmed) {
-          console.log(chalk.gray('已取消'))
-          return
-        }
-      }
-      const removed = removePlugin(id)
-      if (!removed) {
-        if (opts.json) console.log(JSON.stringify({ success: false, error: `没有这个插件：${id}` }))
-        else console.error(chalk.red(`没有这个插件：${id}`))
-        process.exit(1)
-      }
-      if (opts.json) console.log(JSON.stringify({ success: true, removed: id }))
-      else console.log(chalk.green(`已移除 ${id}`))
-    } catch (e) {
-      pluginFail(e, opts.json)
-    }
-  })
-
-for (const [name, enabled] of [['enable', true], ['disable', false]] as const) {
-  pluginCmd
-    .command(`${name} <id>`)
-    .description(`${name === 'enable' ? '启用' : '禁用'}一个插件（${name === 'enable' ? '工具会出现在 MCP 工具表里' : '工具不再出现在 MCP 工具表里'}）`)
-    .option('--json', 'JSON 输出')
-    .action((id, opts) => {
-      try {
-        const record = setPluginFlags(id, { enabled })
-        if (opts.json) console.log(JSON.stringify({ success: true, id: record.id, enabled: record.enabled }))
-        else console.log(chalk.green(`${record.enabled ? '已启用' : '已禁用'} ${record.id}`))
-      } catch (e) {
-        pluginFail(e, opts.json)
-      }
-    })
-}
-
-for (const [name, trusted] of [['trust', true], ['untrust', false]] as const) {
-  pluginCmd
-    .command(`${name} <id>`)
-    .description(trusted ? '信任该插件：调用其工具不再需要 confirm' : '取消信任：调用其工具重新需要 confirm')
-    .option('--json', 'JSON 输出')
-    .action((id, opts) => {
-      try {
-        const record = setPluginFlags(id, { trusted })
-        if (opts.json) console.log(JSON.stringify({ success: true, id: record.id, trusted: record.trusted }))
-        else if (record.trusted) {
-          console.log(chalk.yellow(`已信任 ${record.id}：它的工具将被直接调用，不再逐次确认`))
-          console.log(chalk.gray('这是你的判断，不是对插件的评估——它仍然是第三方代码。'))
-        } else console.log(chalk.green(`已取消信任 ${record.id}`))
-      } catch (e) {
-        pluginFail(e, opts.json)
-      }
-    })
-}
-
-pluginCmd
-  .command('doctor')
-  .description('逐个启动插件并报告能否连通、有哪些工具、声明了什么')
-  .option('--json', 'JSON 输出')
-  .action(async (opts) => {
-    const records = listPlugins()
-    if (!records.length) {
-      if (opts.json) console.log(JSON.stringify({ success: true, total: 0, plugins: [] }))
-      else console.log(chalk.gray('还没有注册任何插件'))
-      return
-    }
-    const results = []
-    for (const record of records) results.push(await checkPluginHealth(record))
-    if (opts.json) {
-      console.log(JSON.stringify({ success: true, total: results.length, plugins: results }))
-      return
-    }
-    for (const r of results) {
-      const isSource = r.kind === 'knowledge-source'
-      const state = !r.enabled
-        ? chalk.gray('已禁用')
-        : isSource
-          ? chalk.green('就绪')
-          : r.ok ? chalk.green('可连通') : chalk.red('连不上')
-      const tail = !isSource && r.ok ? chalk.gray(`  ${r.toolCount} 个工具`) : ''
-      console.log(`${chalk.cyan(r.id)} v${r.version}  ${state}${tail}`)
-      if (r.error) console.log(chalk.red(`    ${r.error}`))
-      for (const tool of r.tools) console.log(chalk.gray(`    · ${tool}`))
-      for (const warning of r.warnings) console.log(chalk.yellow(`    ⚠ ${warning}`))
-      if (r.permissions?.writes?.length) {
-        console.log(chalk.gray(`    声明会写：${r.permissions.writes.join('、')}（仅为声明，宿主无法核实）`))
-      }
-    }
-    console.log(chalk.gray(`\n注册表：${registryFile()}`))
-    console.log(chalk.gray(`插件目录：${pluginRoot()}`))
-  })
-
-pluginCmd
-  .command('run <id>')
-  .description('跑一次知识源插件：产出卡片，并交给知识库消费端读一遍')
-  .option('--since <date>', '起始日期 YYYY-MM-DD')
-  .option('--until <date>', '结束日期 YYYY-MM-DD')
-  .option('--input <dir>', '传给插件的输入目录')
-  .option('--out <dir>', '卡片输出目录（缺省 output/<id>-notes）')
-  .option('--json', 'JSON 输出')
-  .action(async (id, opts) => {
-    const record = listPlugins().find(p => p.id === id)
-    if (!record) {
-      pluginFail(new Error(`没有这个插件：${id}`), opts.json)
-      return
-    }
-    const run = await runKnowledgeSource(record, {
-      since: opts.since,
-      until: opts.until,
-      inputDir: opts.input,
-      outDir: opts.out,
-    })
-    if (!run.ok) {
-      const tail = run.stderr.trim().split(/\r?\n/).filter(Boolean).slice(-5).join('\n')
-      if (opts.json) {
-        console.log(JSON.stringify({
-          success: false,
-          id,
-          error: run.error || '插件失败',
-          stderr: tail,
-        }))
-        process.exit(1)
-      }
-      console.error(chalk.red(`采集失败：${run.error || '插件失败'}`))
-      if (tail) console.error(chalk.gray(tail))
-      process.exit(1)
-    }
-
-    // 卡片是给消费端读的，不是给人读的：这里真的跑一遍消费端再报结果。
-    const lint = await lintCards(run.outDir)
-    if (opts.json) {
-      console.log(JSON.stringify({
-        success: true,
-        id,
-        outDir: run.outDir,
-        cards: lint.cards,
-        readable: lint.readable,
-        links: lint.links,
-        skipped: lint.skipped,
-        lintError: lint.error,
-      }))
-      return
-    }
-    console.log(`${chalk.green('已采集')} ${chalk.cyan(id)} → ${run.outDir}`)
-    if (!lint.ok) {
-      console.log(chalk.yellow(`卡片体检没跑成：${lint.error}`))
-      return
-    }
-    console.log(`卡片 ${lint.cards} 张，消费端读出 ${lint.readable} 张（共 ${lint.links} 条概念链接）`)
-    for (const skip of lint.skipped.slice(0, 8)) {
-      console.log(chalk.yellow(`  ⚠ ${skip.file}：${skip.reason}`))
-    }
-    if (lint.skipped.length > 8) console.log(chalk.gray(`  …还有 ${lint.skipped.length - 8} 张`))
-    if (lint.readable < lint.cards) {
-      console.log(chalk.gray('被跳过的卡片不会产生概念页；按上面的原因改插件，然后重跑。'))
-    }
-  })
-
-const sceneCmd = program
-  .command('scene')
-  .description('会话场景：按会话生效的提示词预设（绑定 → 关键词 → 上次用过的）')
-
-/** 写场景是**本机文件写**，不是 python mutation：同样两段式，措辞照 todos 那条 */
-async function confirmSceneWrite(
-  opts: { dryRun?: boolean; yes?: boolean; json?: boolean },
-  preview: Record<string, unknown>,
-  message: string,
-  apply: () => { ok: boolean; reason?: string },
-): Promise<void> {
-  if (opts.dryRun) {
-    if (opts.json) console.log(JSON.stringify({ success: true, dryRun: true, ...preview }))
-    else console.log(chalk.cyan('预览：') + message)
-    return
-  }
-  if (!opts.yes) {
-    if (opts.json) {
-      console.log(JSON.stringify({
-        success: false,
-        code: 'CONFIRMATION_REQUIRED',
-        error: '先使用 --dry-run --json 预览，再由用户确认后使用 --yes --json 执行',
-      }))
-      process.exit(1)
-    }
-    const { confirmed } = await inquirer.prompt([{ type: 'confirm', name: 'confirmed', message, default: false }])
-    if (!confirmed) {
-      console.log(chalk.gray('已取消'))
-      return
-    }
-  }
-  const result = apply()
-  if (result.ok) assistantScenes.save()
-  const saved = result.ok && !assistantScenes.lastSaveError
-  if (opts.json) {
-    if (!result.ok) {
-      console.log(JSON.stringify({ success: false, code: 'SCENE_OPERATION_FAILED', error: result.reason }))
-      process.exit(1)
-    }
-    // 写失败要说出来：`save()` 不抛异常，代价是必须有地方把它讲出来
-    console.log(JSON.stringify({
-      success: saved,
-      ...(saved ? {} : { code: 'SCENE_SAVE_FAILED', error: assistantScenes.lastSaveError }),
-      ...preview,
-    }))
-    if (!saved) process.exit(1)
-    return
-  }
-  if (!result.ok) {
-    console.log(chalk.red(`✗ ${result.reason}`))
-    process.exit(1)
-  }
-  if (!saved) console.log(chalk.red(`⚠ 已改动内存，但落盘失败：${assistantScenes.lastSaveError}`))
-  else console.log(chalk.green('✓ 完成'))
-}
-
-sceneCmd
-  .command('list')
-  .description('列出所有场景')
-  .option('--json', 'JSON 输出')
-  .action((opts) => {
-    const scenes = assistantScenes.list()
-    if (opts.json) {
-      console.log(JSON.stringify({ success: true, total: scenes.length, scenes }))
-      return
-    }
-    if (!scenes.length) {
-      console.log(chalk.gray('还没有场景。加一个：'))
-      console.log(chalk.gray('  weflow-cli scene add --id 日报 --keywords 日报,推文 --instruction "按主题分组" --dry-run'))
-      return
-    }
-    for (const s of scenes) {
-      console.log(`${s.enabled ? chalk.cyan(s.id) : chalk.gray(s.id + ' [已停用]')}  ${s.name}`)
-      if (s.keywords.length) console.log(chalk.gray(`    关键词：${s.keywords.join('、')}`))
-      if (s.instruction) console.log(chalk.gray(`    ${s.instruction.split('\n')[0].slice(0, 80)}`))
-    }
-  })
-
-sceneCmd
-  .command('show')
-  .argument('<id>', '场景 id')
-  .description('打印一个场景的全部字段')
-  .option('--json', 'JSON 输出')
-  .action((id, opts) => {
-    const scene = assistantScenes.get(id)
-    if (!scene) {
-      if (opts.json) console.log(JSON.stringify({ success: false, code: 'SCENE_NOT_FOUND', error: `没有场景「${id}」` }))
-      else console.log(chalk.red(`没有场景「${id}」`))
-      process.exit(1)
-    }
-    if (opts.json) {
-      console.log(JSON.stringify({ success: true, scene }))
-      return
-    }
-    console.log(`id        ${scene.id}`)
-    console.log(`名称      ${scene.name}`)
-    console.log(`状态      ${scene.enabled ? '启用' : '已停用'}`)
-    console.log(`关键词    ${scene.keywords.join('、') || '（无）'}`)
-    console.log(`所需技能  ${scene.skills.join('、') || '（无）'}`)
-    console.log(`附加指令  ${scene.instruction || '（无）'}`)
-    if (scene.outputSpec) console.log(`输出规范  ${scene.outputSpec}`)
-  })
-
-sceneCmd
-  .command('add')
-  .description('新增一个场景')
-  .requiredOption('--id <id>', '场景 id（字母数字开头，可用 . _ -）')
-  .option('--name <name>', '显示名（默认用 id）')
-  .option('--keywords <list>', '关键词，逗号分隔')
-  .option('--instruction <text>', '附加指令（长文本用 --from-file）')
-  .option('--from-file <path>', '从文件读附加指令（多行中文走这条）')
-  .option('--output-spec <text>', '输出规范')
-  .option('--skills <list>', '所需技能 id，逗号分隔')
-  .option('--dry-run', '仅预览，不写入')
-  .option('--yes', '确认写入')
-  .option('--json', 'JSON 输出')
-  .action(async (opts) => {
-    const id = String(opts.id || '').trim()
-    const idError = validateSceneId(id)
-    if (idError) {
-      if (opts.json) console.log(JSON.stringify({ success: false, code: 'INVALID_SCENE_ID', error: idError }))
-      else console.log(chalk.red(idError))
-      process.exit(1)
-    }
-    let instruction = String(opts.instruction || '')
-    if (opts.fromFile) {
-      const path = String(opts.fromFile)
-      if (!existsSync(path)) {
-        if (opts.json) console.log(JSON.stringify({ success: false, code: 'FILE_NOT_FOUND', error: `读不到 ${path}` }))
-        else console.log(chalk.red(`读不到 ${path}`))
-        process.exit(1)
-      }
-      instruction = readFileSync(path, 'utf8')
-    }
-    const splitList = (v: unknown): string[] => String(v || '').split(/[,;]/).map(s => s.trim()).filter(Boolean)
-    const scene: Scene = {
-      id,
-      name: String(opts.name || '').trim() || id,
-      keywords: splitList(opts.keywords),
-      instruction,
-      outputSpec: String(opts.outputSpec || ''),
-      skills: splitList(opts.skills),
-      enabled: true,
-    }
-    await confirmSceneWrite(opts, { action: 'scene.add', scene: { ...scene, instruction: `(${instruction.length} 字)` } },
-      `确认新增场景「${scene.name}」？`, () => assistantScenes.add(scene))
-  })
-
-sceneCmd
-  .command('remove')
-  .argument('<id>', '场景 id')
-  .description('删除一个场景（连同指向它的绑定）')
-  .option('--dry-run', '仅预览，不删除')
-  .option('--yes', '确认删除')
-  .option('--json', 'JSON 输出')
-  .action(async (id, opts) => {
-    const scene = assistantScenes.get(id)
-    if (!scene) {
-      if (opts.json) console.log(JSON.stringify({ success: false, code: 'SCENE_NOT_FOUND', error: `没有场景「${id}」` }))
-      else console.log(chalk.red(`没有场景「${id}」`))
-      process.exit(1)
-    }
-    await confirmSceneWrite(opts, { action: 'scene.remove', id }, `确认删除场景「${scene.name}」？`,
-      () => { assistantScenes.remove(id); return { ok: true } })
-  })
-
-const toggleScene = (on: boolean) => async (id: string, opts: { dryRun?: boolean; yes?: boolean; json?: boolean }) => {
-  const scene = assistantScenes.get(id)
-  if (!scene) {
-    if (opts.json) console.log(JSON.stringify({ success: false, code: 'SCENE_NOT_FOUND', error: `没有场景「${id}」` }))
-    else console.log(chalk.red(`没有场景「${id}」`))
-    process.exit(1)
-  }
-  await confirmSceneWrite(opts, { action: on ? 'scene.enable' : 'scene.disable', id },
-    `确认${on ? '启用' : '停用'}场景「${scene.name}」？`,
-    () => ({ ok: assistantScenes.setEnabled(id, on) }))
-}
-
-sceneCmd.command('enable')
-  .argument('<id>', '场景 id')
-  .description('启用一个场景')
-  .option('--dry-run', '仅预览').option('--yes', '确认').option('--json', 'JSON 输出')
-  .action(toggleScene(true))
-
-sceneCmd.command('disable')
-  .argument('<id>', '场景 id')
-  .description('停用一个场景（它不再参与匹配）')
-  .option('--dry-run', '仅预览').option('--yes', '确认').option('--json', 'JSON 输出')
-  .action(toggleScene(false))
-
-sceneCmd
-  .command('bind')
-  .argument('<conversation>', '会话 id（微信里就是 conversationId；本机面板用它的记忆桶）')
-  .requiredOption('--scene <id>', '要绑定的场景 id')
-  .description('把某个场景固定绑到一个会话')
-  .option('--dry-run', '仅预览').option('--yes', '确认').option('--json', 'JSON 输出')
-  .action(async (conversation, opts) => {
-    const id = String(opts.scene || '').trim()
-    await confirmSceneWrite(opts, { action: 'scene.bind', conversation, scene: id },
-      `确认把场景「${id}」绑到会话 ${conversation}？`,
-      () => assistantScenes.bind(conversation, id))
-  })
-
-sceneCmd
-  .command('unbind')
-  .argument('<conversation>', '会话 id')
-  .description('解绑：这个会话回到按关键词自动挑')
-  .option('--dry-run', '仅预览').option('--yes', '确认').option('--json', 'JSON 输出')
-  .action(async (conversation, opts) => {
-    await confirmSceneWrite(opts, { action: 'scene.unbind', conversation },
-      `确认解绑会话 ${conversation}？`,
-      () => assistantScenes.bind(conversation, null))
-  })
+registerSceneCommands(program)
 
 // ==================== assistant (第二大脑持久化 Agent) ====================
 const assistantCmd = program
@@ -9420,7 +6378,11 @@ assistantCmd
  */
 program
   .command('panel')
-  .description('打开本机面板窗口 (Electron 悬浮球；没有 Electron 就降级用 Edge --app)')
+  // 文案要按平台说：Windows 上是 Edge/Chrome 的 `msedge.exe --app`，macOS 上根本没有
+  // Program Files，找的是 /Applications 里 app bundle 内的可执行文件（2026-12-05 真机修）。
+  .description('打开本机面板窗口 (' + (process.platform === 'darwin'
+    ? 'Electron 窗口；没有 Electron 就降级用 Chrome/Edge 的 --app 窗口'
+    : 'Electron 悬浮球；没有 Electron 就降级用 Edge --app') + ')')
   .option('--status', '只看状态，不打开窗口')
   .option('--ask <text>', '在命令行里问一句（面板减去像素）')
   .option('--scene <id>', '只给本次 --ask 使用的场景，不改变会话绑定')
@@ -9564,6 +6526,8 @@ program
     const { spawn } = await import('child_process')
     let launched: string
     let url: string | null = null
+    /** 没有 Electron/Chromium 时，有没有成功交给系统默认浏览器打开 */
+    let systemOpened = false
     if (electron.found) {
       // argv 里**什么都没有**：不带 token、不带端口、不带 URL（命令行对同机任何进程可见）
       //
@@ -9655,16 +6619,27 @@ program
       child.unref()
       launched = 'browser'
     } else {
-      // 两条路都没有：**别静默什么都不做**，把地址交出去
+      // 两条路都没有窗口程序：**先用系统默认浏览器打开**，再把地址交出去兜底。
+      // 为什么以前只打印地址：担心"交给用户时口令已过期"。但真机（macOS）实测的体验正好相反——
+      // 用户复制粘贴那串带一次性口令的 URL，超过 60 秒后拿到的是 401，而屏幕上没有任何提示
+      // 说明它有时效。系统级 `open`/`xdg-open`/`rundll32` 是逐平台的（见 cliShared.openLocalUrl），
+      // 所以这里直接用，成功就不需要用户碰命令行。
       const pair = await panelPair(endpoint)
       url = pair.ok ? pair.data.url : `http://127.0.0.1:${endpoint.port}/panel`
       launched = 'none'
+      try {
+        await openLocalUrl(url)
+        systemOpened = true
+      } catch {
+        systemOpened = false
+      }
     }
 
     if (opts.json) {
       // 展开在前、实际结果在后：`preview.shell` 是"打算用哪个"，这里是"实际用了哪个"，
       // 两者可能不同（例如打算用 Electron 但 spawn 之后没起来）——以后者为准
-      console.log(JSON.stringify({ ...preview, success: true, shell: launched, port: endpoint.port, url }))
+      console.log(JSON.stringify({ ...preview, success: true, shell: launched, port: endpoint.port, url,
+                                   systemOpened: launched === 'none' ? systemOpened : false }))
       return
     }
     if (launched === 'electron') {
@@ -9675,10 +6650,70 @@ program
       console.log(chalk.yellow('  注意：这条路给不了悬浮球——浏览器窗口不能无边框/置顶，也没有托盘与快捷键。'))
       console.log(chalk.gray('  想要真·悬浮球：npm i -g electron 之后再跑一次'))
     } else {
-      console.log(chalk.yellow('没找到 Electron，也没找到 Edge/Chrome。自己打开这个地址即可：'))
+      if (systemOpened) {
+        console.log(chalk.green('✓ 已用系统默认浏览器打开面板'))
+      } else {
+        console.log(chalk.yellow('没找到 Electron，也没找到 Edge/Chrome，也不方便调系统浏览器。自己打开这个地址：'))
+      }
       console.log(chalk.cyan(`  ${url}`))
+      // 这句话是必须的：URL 里带的是**一次性口令**，只活 60 秒。以前不说，用户晚一步打开
+      // 就得到 401，而屏幕上没有"它过期了"的任何线索（真机上就是这么被绊住的）。
+      console.log(chalk.gray('  链接里是一次性口令，60 秒内有效；过期了重跑一次 weflow-cli panel 拿新的。'))
       console.log(chalk.gray('  想要悬浮球：npm i -g electron'))
     }
+  })
+
+program
+  .command('search-messages')
+  .description('按关键词检索全部本地聊天记录（纯本地、不出网；可按时间与类型过滤）')
+  .option('-q, --query <words>', '关键词，空格分隔表示 OR')
+  .option('--since <time>', '起点：2026-01-01 或相对写法 30d / 12h / 2w')
+  .option('--until <time>', '终点（含当天）：2026-01-01')
+  .option('--scope <kind>', 'all | chatroom | private | official', 'all')
+  .option('--talker <words>', '只在这些会话里找（显示名或 id 的子串，多个用逗号分隔）')
+  .option('--limit <number>', '最多返回几条', '20')
+  .option('--with-text', '返回正文（每条截断到 1500 字），默认只给片段')
+  .option('--with-media', '额外判断这条是图片/视频/文件/链接（只报类型）')
+  .option('--expand-forward', '合并转发展开成条目（嵌套有深度上限）')
+  .option('--build-index', '建立/重建本地补充索引（覆盖纯媒体与文件消息）')
+  .option('--index-status', '只看补充索引状态')
+  .option('--force', '与 --build-index 一起用：强制重建')
+  .option('--all', '所有关键词都要命中（默认任一命中即可）')
+  .option('--sort <mode>', 'time=按时间倒序（默认）| relevance=按命中词数', 'time')
+  .option('--json', '输出 JSON 格式')
+  .action(async (opts) => {
+    const indexOnly = Boolean(opts.buildIndex || opts.indexStatus)
+    if (!indexOnly && (!opts.query || !String(opts.query).trim())) {
+      if (opts.json) {
+        console.log(JSON.stringify({ success: false, code: 'MISSING_QUERY', error: '缺少 --query' }))
+        process.exit(1)
+      }
+      console.error(chalk.red('缺少 --query（例：weflow-cli search-messages -q "部署 上线"）'))
+      process.exit(1)
+    }
+    const limit = parseCliInteger(opts.limit, 'limit', 1, 100, opts.json)
+    const scope = requireCliChoice(opts.scope, ['all', 'chatroom', 'private', 'official'], 'scope', opts.json)
+
+    const args = ['--query', String(opts.query || ''), '--scope', scope, '--limit', String(limit)]
+    if (opts.buildIndex) args.push('--build-index')
+    if (opts.indexStatus) args.push('--index-status')
+    if (opts.force) args.push('--force')
+    if (opts.all) args.push('--all')
+    args.push('--sort', requireCliChoice(opts.sort, ['time', 'relevance'], 'sort', opts.json))
+    if (opts.since) args.push('--since', String(opts.since))
+    if (opts.until) args.push('--until', String(opts.until))
+    if (opts.withText) args.push('--with-text')
+    if (opts.withMedia) args.push('--with-media')
+    if (opts.expandForward) args.push('--expand-forward')
+    if (opts.json) args.push('--json')
+    await runPythonCli('search_messages.py', args, {
+      json: !!opts.json,
+      code: 'SEARCH_MESSAGES_FAILED',
+      humanLabel: '检索失败',
+      jsonMessage: '检索不可用：先运行 check --json 检查配置与依赖',
+      // 会话标识走环境变量，不进参数列表（privacy-paths 测试钉着这条）
+      env: opts.talker ? { WEFLOW_TALKER: String(opts.talker) } : undefined,
+    })
   })
 
 program
@@ -9688,491 +6723,21 @@ program
   .option('--limit <number>', '最多显示多少个公众号', '30')
   .option('--json', '输出 JSON 格式')
   .action(async (opts) => {
-    const { execFile } = await import('child_process')
-    const { promisify } = await import('util')
-    const execFileAsync = promisify(execFile)
-    const script = join(resolvePackageRoot(), 'scripts', 'daily_stats.py')
     const days = parseCliInteger(opts.days, 'days', 1, 3650, opts.json)
     const limit = parseCliInteger(opts.limit, 'limit', 1, 1000, opts.json)
-
-    try {
-      const args = [script, '--days', String(days), '--limit', String(limit)]
-      if (opts.json) args.push('--json')
-      const { stdout } = await execFileAsync(getPythonCommand(), args, {
-        timeout: 300_000,
-        maxBuffer: 10 * 1024 * 1024,
-        env: pythonProcessEnv(),
-      })
-      console.log(stdout)
-    } catch (e: any) {
-      if (opts.json) {
-        console.log(JSON.stringify({
-          success: false,
-          code: 'DAILY_STATS_FAILED',
-          error: '公众号统计不可用，请运行 check --json 检查配置和依赖',
-        }))
-        process.exit(1)
-      }
-      console.error(chalk.red(`\n${safeSubprocessError(e, '统计失败')}`))
-      process.exit(1)
-    }
-  })
-
-// ==================== bonds ====================
-program
-  .command('bonds')
-  .description('关系温度：谁在冷却、谁在变热、谁只有微信这一条线（只读本地库，不联网、不调模型）')
-  .option('--days <number>', '看最近多少天', '365')
-  .option('--limit <number>', '最多扫几个会话', '400')
-  .option('--top <number>', '每组列几条', '12')
-  .option('--skip <name>', '排除某个名字或 id（可重复）', (value: string, acc: string[]) => {
-    acc.push(value)
-    return acc
-  }, [] as string[])
-  .option('--json', '输出 JSON 格式')
-  .action(async (opts) => {
-    const { execFile } = await import('child_process')
-    const { promisify } = await import('util')
-    const execFileAsync = promisify(execFile)
-    const script = join(resolvePackageRoot(), 'scripts', 'bonds.py')
-    const days = parseCliInteger(opts.days, 'days', 1, 3650, opts.json)
-    const limit = parseCliInteger(opts.limit, 'limit', 1, 5000, opts.json)
-    const top = parseCliInteger(opts.top, 'top', 1, 200, opts.json)
-
-    try {
-      const args = [script, '--days', String(days), '--limit', String(limit), '--top', String(top)]
-      for (const name of (opts.skip as string[]) || []) args.push('--skip', name)
-      if (opts.json) args.push('--json')
-      const { stdout } = await execFileAsync(getPythonCommand(), args, {
-        timeout: 300_000,
-        maxBuffer: 10 * 1024 * 1024,
-        env: pythonProcessEnv(),
-      })
-      console.log(stdout)
-    } catch (e: any) {
-      if (opts.json) {
-        console.log(JSON.stringify({
-          success: false,
-          code: 'BONDS_FAILED',
-          error: '关系温度不可用，请运行 check --json 检查配置和依赖',
-        }))
-        process.exit(1)
-      }
-      console.error(chalk.red(`\n${safeSubprocessError(e, '统计失败')}`))
-      process.exit(1)
-    }
-  })
-
-// ==================== today（那年今日）====================
-program
-  .command('today')
-  .description('那年今日：几年前的今天你在聊什么（只读本地库，不联网）')
-  .option('--years <list>', '往前看几年，逗号分隔', '1,3,5')
-  .option('--talker <name>', '只看某个会话（wxid 或昵称）')
-  .option('--limit <number>', '每天最多列几条', '6')
-  .option('--json', '输出 JSON 格式')
-  .action(async (opts) => {
-    const { execFile } = await import('child_process')
-    const { promisify } = await import('util')
-    const execFileAsync = promisify(execFile)
-    const script = join(resolvePackageRoot(), 'scripts', 'on_this_day.py')
-    const limit = parseCliInteger(opts.limit, 'limit', 1, 200, opts.json)
-
-    try {
-      const args = [script, '--years', String(opts.years || '1,3,5'), '--limit', String(limit)]
-      if (opts.json) args.push('--json')
-      // D-020：会话标识不进子进程 argv（进程列表里看得见），走 WEFLOW_TALKER。
-      const { stdout } = await execFileAsync(getPythonCommand(), args, {
-        timeout: 300_000,
-        maxBuffer: 10 * 1024 * 1024,
-        env: createPythonProcessEnv(opts.talker ? { WEFLOW_TALKER: String(opts.talker) } : {}),
-      })
-      console.log(stdout)
-    } catch (e: any) {
-      if (opts.json) {
-        console.log(JSON.stringify({
-          success: false,
-          code: 'TODAY_FAILED',
-          error: '那年今日不可用，请运行 check --json 检查配置和依赖',
-        }))
-        process.exit(1)
-      }
-      console.error(chalk.red(`\n${safeSubprocessError(e, '回溯失败')}`))
-      process.exit(1)
-    }
-  })
-
-// ==================== network（人脉图谱）====================
-program
-  .command('network')
-  .description('人脉图谱：共同群、谁能做引荐人（只读 contact.db，不碰聊天内容）')
-  .option('--groups', '列群概览（成员数）')
-  .option('--with <name>', '我和他共同在哪些群')
-  .option('--intro <name>', '谁适合把我介绍给他')
-  .option('--json', '输出 JSON 格式')
-  .action(async (opts) => {
-    const { execFile } = await import('child_process')
-    const { promisify } = await import('util')
-    const execFileAsync = promisify(execFile)
-    const script = join(resolvePackageRoot(), 'scripts', 'network.py')
-
-    try {
-      const args = [script]
-      if (opts.groups) args.push('--groups')
-      if (opts.with) args.push('--with', String(opts.with))
-      if (opts.intro) args.push('--intro', String(opts.intro))
-      if (opts.json) args.push('--json')
-      if (args.length === 1) {
-        console.error(chalk.yellow('\n用法：network --groups | --with <名字> | --intro <名字>'))
-        process.exit(1)
-      }
-      const { stdout } = await execFileAsync(getPythonCommand(), args, {
-        timeout: 300_000,
-        maxBuffer: 10 * 1024 * 1024,
-        env: pythonProcessEnv(),
-      })
-      console.log(stdout)
-    } catch (e: any) {
-      if (opts.json) {
-        console.log(JSON.stringify({
-          success: false,
-          code: 'NETWORK_FAILED',
-          error: '人脉图谱不可用，请运行 check --json 检查配置和依赖',
-        }))
-        process.exit(1)
-      }
-      console.error(chalk.red(`\n${safeSubprocessError(e, '查询失败')}`))
-      process.exit(1)
-    }
-  })
-
-// ==================== promises（欠账清单）====================
-program
-  .command('promises')
-  .description('欠账清单：我说过要给谁做什么、后来做了没有（规则判定，带原话与后续证据）')
-  .option('--days <number>', '看最近多少天', '60')
-  .option('--talker <name>', '只看某个会话')
-  .option('--limit <number>', '最多列几条', '30')
-  .option('--json', '输出 JSON 格式')
-  .action(async (opts) => {
-    const { execFile } = await import('child_process')
-    const { promisify } = await import('util')
-    const execFileAsync = promisify(execFile)
-    const script = join(resolvePackageRoot(), 'scripts', 'promises.py')
-    const days = parseCliInteger(opts.days, 'days', 1, 3650, opts.json)
-    const limit = parseCliInteger(opts.limit, 'limit', 1, 500, opts.json)
-
-    try {
-      const args = [script, '--days', String(days), '--limit', String(limit)]
-      if (opts.json) args.push('--json')
-      // D-020：同 today——会话标识走 WEFLOW_TALKER，不进 argv。
-      const { stdout } = await execFileAsync(getPythonCommand(), args, {
-        timeout: 300_000,
-        maxBuffer: 10 * 1024 * 1024,
-        env: createPythonProcessEnv(opts.talker ? { WEFLOW_TALKER: String(opts.talker) } : {}),
-      })
-      console.log(stdout)
-    } catch (e: any) {
-      if (opts.json) {
-        console.log(JSON.stringify({
-          success: false,
-          code: 'PROMISES_FAILED',
-          error: '欠账清单不可用，请运行 check --json 检查配置和依赖',
-        }))
-        process.exit(1)
-      }
-      console.error(chalk.red(`\n${safeSubprocessError(e, '统计失败')}`))
-      process.exit(1)
-    }
-  })
-
-// ==================== ask（带引用的问答）====================
-program
-  .command('ask <question>')
-  .description('问一句：路由 → 取证据 → 判定 → 组句 → 校验，每条结论都挂原话')
-  .option('--profile <name>', '出网档位：balanced（默认）| offline | cloud', 'balanced')
-  .option('--thread <id>', '线程 id：让"那后来呢"接上上一轮')
-  .option('--fresh', '不复用上次的阶段产物，全部重算')
-  .option('--json', '输出 JSON 格式')
-  .action(async (question: string, opts) => {
-    const { execFile } = await import('child_process')
-    const { promisify } = await import('util')
-    const execFileAsync = promisify(execFile)
-    const script = join(resolvePackageRoot(), 'scripts', 'ask.py')
-
-    const args = [script, String(question), '--profile', String(opts.profile)]
-    if (opts.thread) args.push('--thread', String(opts.thread))
-    if (opts.fresh) args.push('--fresh')
+    const args = ['--days', String(days), '--limit', String(limit)]
     if (opts.json) args.push('--json')
-
-    try {
-      const { stdout } = await execFileAsync(getPythonCommand(), args, {
-        timeout: 600_000,
-        maxBuffer: 10 * 1024 * 1024,
-        env: createPythonProcessEnv({}),
-      })
-      console.log(stdout.trimEnd())
-    } catch (e: any) {
-      // 与 ask.py 自己的契约一致：读不出来就说读不出来，不编一个空答案。
-      if (opts.json) {
-        console.log(JSON.stringify({
-          success: false,
-          code: 'ASK_FAILED',
-          error: '问答不可用，请先运行 weflow-cli check --report 检查配置与依赖',
-        }))
-        process.exit(1)
-      }
-      console.error(chalk.red(`\n${safeSubprocessError(e, '问答失败')}`))
-      process.exit(1)
-    }
-  })
-
-// ==================== leads（线索雷达）====================
-program
-  .command('leads')
-  .description('线索雷达：聊天里的报价/采购/合作/需求信号，带原话与跟进状态（规则判定，不调模型）')
-  .option('--days <number>', '看最近多少天', '30')
-  .option('--min-score <number>', '最低分，4 分以上更接近真实生意', '2')
-  .option('--limit <number>', '最多列几条', '20')
-  .option('--json', '输出 JSON 格式')
-  .action(async (opts) => {
-    const { execFile } = await import('child_process')
-    const { promisify } = await import('util')
-    const execFileAsync = promisify(execFile)
-    const script = join(resolvePackageRoot(), 'scripts', 'leads.py')
-    const days = parseCliInteger(opts.days, 'days', 1, 3650, opts.json)
-    const minScore = parseCliInteger(opts.minScore, 'min-score', 1, 50, opts.json)
-    const limit = parseCliInteger(opts.limit, 'limit', 1, 500, opts.json)
-
-    try {
-      const args = [script, '--days', String(days), '--min-score', String(minScore),
-                    '--limit', String(limit)]
-      if (opts.json) args.push('--json')
-      const { stdout } = await execFileAsync(getPythonCommand(), args, {
-        timeout: 300_000,
-        maxBuffer: 10 * 1024 * 1024,
-        env: pythonProcessEnv(),
-      })
-      console.log(stdout)
-    } catch (e: any) {
-      if (opts.json) {
-        console.log(JSON.stringify({
-          success: false,
-          code: 'LEADS_FAILED',
-          error: '线索雷达不可用，请运行 check --json 检查配置和依赖',
-        }))
-        process.exit(1)
-      }
-      console.error(chalk.red(`\n${safeSubprocessError(e, '统计失败')}`))
-      process.exit(1)
-    }
-  })
-
-// ==================== media（媒体精确匹配）====================
-program
-  .command('media')
-  .description('媒体精确匹配：用 hardlink.db 把 md5 直接对到本地文件（图片/文件/视频；本地只读）')
-  .option('--md5 <prefix>', '按 md5 前缀查')
-  .option('--type <kind>', 'image | file | video | all', 'all')
-  .option('--limit <n>', '最多列几条', '20')
-  .option('--missing-only', '只列文件已不在本地的（微信会清理）')
-  .option('--json', '输出 JSON 格式')
-  .action(async (opts) => {
-    const { execFile } = await import('child_process')
-    const { promisify } = await import('util')
-    const execFileAsync = promisify(execFile)
-    const script = join(resolvePackageRoot(), 'scripts', 'media_index.py')
-    const limit = parseCliInteger(opts.limit, 'limit', 1, 5000, opts.json)
-
-    try {
-      const args = [script, '--type', String(opts.type || 'all'), '--limit', String(limit)]
-      if (opts.md5) args.push('--md5', String(opts.md5))
-      if (opts.missingOnly) args.push('--missing-only')
-      if (opts.json) args.push('--json')
-      const { stdout } = await execFileAsync(getPythonCommand(), args, {
-        timeout: 300_000,
-        maxBuffer: 16 * 1024 * 1024,
-        env: pythonProcessEnv(),
-      })
-      console.log(stdout)
-    } catch (e: any) {
-      if (opts.json) {
-        console.log(JSON.stringify({
-          success: false,
-          code: 'MEDIA_FAILED',
-          error: '媒体索引不可用，请运行 check --json 检查配置和依赖',
-        }))
-        process.exit(1)
-      }
-      console.error(chalk.red(`\n${safeSubprocessError(e, '查询失败')}`))
-      process.exit(1)
-    }
-  })
-
-// ==================== replay（关系时间重放）====================
-program
-  .command('replay')
-  .description('关系网络时间重放：按月展开，生成可播放的单文件 HTML（本地、离线、不调模型）')
-  .option('--out <file>', '输出路径', 'output/replay.html')
-  .option('--min-weight <number>', '当月互动量门槛，低于此不计入', '10')
-  .option('--json', '只输出聚合结果（验收用）')
-  .action(async (opts) => {
-    const { execFile } = await import('child_process')
-    const { promisify } = await import('util')
-    const execFileAsync = promisify(execFile)
-    const script = join(resolvePackageRoot(), 'scripts', 'replay.py')
-    const minWeight = parseCliInteger(opts.minWeight, 'min-weight', 1, 10000, opts.json)
-
-    try {
-      const args = [script, '--min-weight', String(minWeight), '--out', String(opts.out)]
-      if (opts.json) args.push('--json')
-      const { stdout } = await execFileAsync(getPythonCommand(), args, {
-        timeout: 600_000,
-        maxBuffer: 64 * 1024 * 1024,
-        env: pythonProcessEnv(),
-      })
-      console.log(stdout)
-    } catch (e: any) {
-      if (opts.json) {
-        console.log(JSON.stringify({
-          success: false,
-          code: 'REPLAY_FAILED',
-          error: '时间重放不可用，请运行 check --json 检查配置和依赖',
-        }))
-        process.exit(1)
-      }
-      console.error(chalk.red(`\n${safeSubprocessError(e, '生成失败')}`))
-      process.exit(1)
-    }
-  })
-
-// ==================== timeline（某号观点演变）====================
-program
-  .command('timeline')
-  .description('观点时间线：某个公众号历次文章与要点，可按时间看它说法的变化')
-  .option('--source <name>', '公众号名（子串匹配）')
-  .option('--list', '列出存了哪些号、各多少篇')
-  .option('--limit <number>', '最多列几篇（最近的在前）', '30')
-  .option('--ai', '让模型总结观点变化（需要 API key）')
-  .option('--json', '输出 JSON 格式')
-  .action(async (opts) => {
-    const { execFile } = await import('child_process')
-    const { promisify } = await import('util')
-    const execFileAsync = promisify(execFile)
-    const script = join(resolvePackageRoot(), 'scripts', 'opinion_timeline.py')
-    const limit = parseCliInteger(opts.limit, 'limit', 1, 2000, opts.json)
-
-    try {
-      const args = [script, '--limit', String(limit)]
-      if (opts.list) args.push('--list')
-      if (opts.source) args.push('--source', String(opts.source))
-      if (opts.ai) args.push('--ai')
-      if (opts.json) args.push('--json')
-      if (!opts.list && !opts.source) {
-        console.error(chalk.yellow('\n用法：timeline --list | --source <公众号名>'))
-        process.exit(1)
-      }
-      const { stdout } = await execFileAsync(getPythonCommand(), args, {
-        timeout: 300_000,
-        maxBuffer: 10 * 1024 * 1024,
-        env: pythonProcessEnv(),
-      })
-      console.log(stdout)
-    } catch (e: any) {
-      if (opts.json) {
-        console.log(JSON.stringify({
-          success: false,
-          code: 'TIMELINE_FAILED',
-          error: '观点时间线不可用，请先运行 daily 生成日报',
-        }))
-        process.exit(1)
-      }
-      console.error(chalk.red(`\n${safeSubprocessError(e, '读取失败')}`))
-      process.exit(1)
-    }
-  })
-
-// ==================== daily-server ====================
-program
-  .command('daily-server')
-  .description('启动本地日报阅读器（浏览器浏览 + 收藏 + 笔记）')
-  .option('-d, --date <YYYY-MM-DD>', '日期')
-  .option('-p, --port <n>', '端口', '8765')
-  .option('--open', '自动打开浏览器')
-  .option('--status', '仅检查阅读器状态，不启动服务')
-  .option('--dry-run', '仅预览，不启动服务或打开浏览器')
-  .option('--yes', '确认启动本地阅读器')
-  .option('--json', '输出机器可读状态；启动仍需 --yes')
-  .action(async (opts) => {
-    const { spawn } = await import('child_process')
-    const pkgRoot = resolvePackageRoot()
-    const favServer = join(pkgRoot, 'scripts', 'fav_server.py')
-    const port = parseCliInteger(opts.port, 'port', 1, 65535, opts.json)
-    if (opts.date) requireCliDate(opts.date, opts.json)
-
-    if (opts.status) {
-      try {
-        const response = await fetch(`http://127.0.0.1:${port}/api/status`, { signal: AbortSignal.timeout(2000) })
-        const status = await response.json() as { ok?: boolean; service?: string; date?: string }
-        const data = { success: response.ok && status.ok === true, running: response.ok, port, date: status.date || null }
-        if (opts.json) console.log(JSON.stringify(data, null, 2))
-        else console.log(data.running ? chalk.green(`阅读器正在运行 (${data.date || '日期未知'})`) : chalk.gray('阅读器未运行'))
-      } catch {
-        const data = { success: true, running: false, port, date: null }
-        if (opts.json) console.log(JSON.stringify(data, null, 2))
-        else console.log(chalk.gray('阅读器未运行'))
-      }
-      return
-    }
-
-    const date = opts.date || defaultDailyDate()
-    const preview = {
-      success: true,
-      dryRun: true,
-      action: 'daily-reader.start',
-      date,
-      port,
-      loopbackOnly: true,
-      opensBrowser: Boolean(opts.open),
-    }
-    if (opts.dryRun) {
-      if (opts.json) console.log(JSON.stringify(preview))
-      else console.log(chalk.cyan(`阅读器启动预览：${date}，本机端口 ${port}${opts.open ? '，并打开浏览器' : ''}。`))
-      return
-    }
-    if (opts.json && !opts.yes) {
-      console.log(JSON.stringify({ ...preview, success: false, dryRun: false, code: 'CONFIRMATION_REQUIRED' }))
-      process.exit(1)
-    }
-    if (opts.json) {
-      const result = await startDetachedDailyReader(favServer, date, port)
-      if (result.success && opts.open) await openLocalUrl(`http://localhost:${port}`)
-      console.log(JSON.stringify({
-        ...result,
-        action: 'daily-reader.start',
-        date,
-        port,
-        openedBrowser: result.success && Boolean(opts.open),
-      }))
-      if (!result.success) process.exit(1)
-      return
-    }
-    console.log(chalk.cyan(`⭐ 启动日报阅读器\n`))
-    console.log(chalk.gray(`  日期: ${date}`))
-    console.log(chalk.gray(`  地址: http://localhost:${port}`))
-    console.log()
-
-    if (opts.open) {
-      await openLocalUrl(`http://localhost:${port}`)
-    }
-
-    const child = spawn(getPythonCommand(), [favServer, '--date', date, '--port', String(port)], {
-      windowsHide: true,
-      stdio: 'inherit',
-      env: pythonProcessEnv(),
+    await runPythonCli('daily_stats.py', args, {
+      json: !!opts.json,
+      code: 'DAILY_STATS_FAILED',
+      humanLabel: '统计失败',
+      jsonMessage: '公众号统计不可用，请运行 check --json 检查配置和依赖',
     })
-    process.on('SIGINT', () => child.kill())
   })
+
+registerInsightCommands(program)
+
+registerDailyServerCommands(program)
 
 // ==================== Interactive Menu (no arguments) ====================
 program
@@ -10182,17 +6747,31 @@ program
   .option('--dry-run', '仅预览文件写入，不修改文件')
   .option('--yes', '确认写入配置文件')
   .option('--json-result', '写入模式输出 JSON 结果，不返回本地路径')
+  .option('--source', '生成源码开发模式配置（npx tsx mcp-server/index.ts）；默认是 npm 安装模式')
   .action(async (opts) => {
     const { writeFileSync } = await import('fs')
-    const config = {
-      mcpServers: {
-        weflow: {
-          command: 'npx',
-          args: ['tsx', 'mcp-server/index.ts'],
-          cwd: '${workspaceFolder}',
-        },
-      },
-    }
+    // 默认走 npm 安装模式：`weflow-mcp` 这个 bin 直接启动编译产物，不需要 devDependency 的
+    // tsx，也不依赖 cwd 指向源码目录——旧配置对 `npm i -g weflow-cli` 的用户根本跑不起来
+    // （`npx -y weflow-cli` 无参数启动的是交互菜单，不是 MCP server）。
+    // `--source` 保留原来的源码开发模式给仓库内开发用。
+    const config = opts.source
+      ? {
+          mcpServers: {
+            weflow: {
+              command: 'npx',
+              args: ['tsx', 'mcp-server/index.ts'],
+              cwd: '${workspaceFolder}',
+            },
+          },
+        }
+      : {
+          mcpServers: {
+            weflow: {
+              command: 'npx',
+              args: ['-y', 'weflow-mcp'],
+            },
+          },
+        }
     const json = JSON.stringify(config, null, 2)
     if (opts.output) {
       const preview = { success: true, dryRun: true, action: 'mcp-config.write', overwrite: existsSync(opts.output) }
@@ -10299,8 +6878,11 @@ program
       const { execFileSync } = await import('child_process')
       const requiredDependencies = ['sqlcipher3', 'html2text', 'zstandard', 'cryptography']
       // 可选依赖按功能分组：缺了只是对应功能不可用，不该让整个 check 变红。
-    // PIL / requests / fitz 分别服务图片与头像、面板抓取、PDF 渲染。
-    const optionalDependencies = ['scrapling', 'PIL', 'requests', 'fitz']
+      // PIL / requests / fitz / pyzipper 分别服务图片与头像、面板抓取、PDF 渲染、
+      // `export --zip --password`（WinZip AES-256）。pyzipper 是 2026-12-05 真机补上的：
+      // 它在 requirements.txt 里，但 check 的清单里没有，于是"打包加密为什么报缺包"
+      // 在 check 输出里找不到任何线索。
+      const optionalDependencies = ['scrapling', 'PIL', 'requests', 'fitz', 'pyzipper']
       let pythonVersion = ''
       try {
         pythonVersion = execFileSync(getPythonCommand(), ['--version'], { windowsHide: true, encoding: 'utf8', timeout: 5000 }).trim()
@@ -10380,8 +6962,47 @@ program
       return data
     }
 
+    /**
+     * 把 `collectCheckData()` 的结果转成诊断输入。
+     *
+     * 抽出来是因为**两份输出要用同一份判定**：`--report` 渲染成人读的文本，
+     * `--json` 要带上同一套 `nextSteps` 给 Agent。以前只有 `--report` 那份构造了输入，
+     * 于是"报告里说下一步是 A、JSON 里什么都没有"——Agent 只能猜。
+     */
+    const buildDiagnosticInput = (data: Awaited<ReturnType<typeof collectCheckData>>) => ({
+      cliVersion: CLI_VERSION,
+      // 本地时间：用户对照日志/截图时要能直接对上，UTC 会多一步换算
+      generatedAt: new Date().toLocaleString('zh-CN', { hour12: false }),
+      platform: process.platform,
+      arch: process.arch,
+      nodeVersion: process.versions.node,
+      python: {
+        command: getPythonCommand(),
+        available: !!data.runtime.python.available,
+        version: String(data.runtime.python.version || ''),
+      },
+      dependencies: data.dependencies,
+      configuration: data.configuration,
+      keys: {
+        messageKeyConfigured: !!configService.get('ntKey') || !!configService.get('decryptKey'),
+        passphraseConfigured: !!configService.get('favPassphrase'),
+      },
+      wechatClient: {
+        running: data.wechatClient.running,
+        version: data.wechatClient.version,
+        note: data.wechatClient.note,
+        dataDirMatchesConfig: data.wechatClient.dataDirMatchesConfig,
+        dataDirs: data.wechatClient.dataDirs,
+        unusableVersionDirs: data.wechatClient.unusableVersionDirs,
+        compatibility: data.wechatClient.compatibility,
+      },
+    })
+
     if (opts.json) {
-      console.log(JSON.stringify(await collectCheckData(), null, 2))
+      const data = await collectCheckData()
+      // `--json` 是给 Agent 读的：它下一步要做什么，不该只能靠人去读 `--report` 的文本。
+      // 这里带上同一套 nextSteps（纯函数，与报告同源），避免两处各说一套。
+      console.log(JSON.stringify({ ...data, nextSteps: nextSteps(buildDiagnosticInput(data)) }, null, 2))
       return
     }
 
@@ -10389,34 +7010,7 @@ program
     // 那个循环的出口 —— issue #3/#9/#10 与 2026-10-18 那封邮件都是同一个根因被描述成四种现象。
     if (opts.report) {
       const data = await collectCheckData()
-      console.log(renderDiagnosticReport({
-        cliVersion: CLI_VERSION,
-        // 本地时间：用户对照日志/截图时要能直接对上，UTC 会多一步换算
-        generatedAt: new Date().toLocaleString('zh-CN', { hour12: false }),
-        platform: process.platform,
-        arch: process.arch,
-        nodeVersion: process.versions.node,
-        python: {
-          command: getPythonCommand(),
-          available: !!data.runtime.python.available,
-          version: String(data.runtime.python.version || ''),
-        },
-        dependencies: data.dependencies,
-        configuration: data.configuration,
-        keys: {
-          messageKeyConfigured: !!configService.get('ntKey') || !!configService.get('decryptKey'),
-          passphraseConfigured: !!configService.get('favPassphrase'),
-        },
-        wechatClient: {
-          running: data.wechatClient.running,
-          version: data.wechatClient.version,
-          note: data.wechatClient.note,
-          dataDirMatchesConfig: data.wechatClient.dataDirMatchesConfig,
-          dataDirs: data.wechatClient.dataDirs,
-          unusableVersionDirs: data.wechatClient.unusableVersionDirs,
-          compatibility: data.wechatClient.compatibility,
-        },
-      }))
+      console.log(renderDiagnosticReport(buildDiagnosticInput(data)))
       return
     }
 
@@ -10431,7 +7025,11 @@ program
     let pythonOk = false
     try {
       const pyVer = execFileSync(pythonCommand, ['--version'], { windowsHide: true, encoding: 'utf-8', timeout: 5000 }).trim()
-      console.log(chalk.white('Python: '), chalk.green(pyVer))
+      // 版本号之外**必须**报路径：2026-12-05 在 macOS 真机上踩过——用户先把依赖装进 venv、
+      // 再让 PATH 优先它，但 `~/.weflow-cli/python-cmd.json` 里缓存着更早探测到的
+      // /usr/bin/python3，于是 check 一直报"缺少 zstandard"，而那个包明明已经装好了。
+      // 只报版本时，这句话看起来像是包没装对。
+      console.log(chalk.white('Python: '), chalk.green(pyVer), chalk.gray(`(${pythonCommand})`))
       pythonOk = true
     } catch {
       console.log(chalk.white('Python: '), chalk.red('✗ 未找到'))
@@ -10460,9 +7058,21 @@ program
           // 上面那条 --user 会被直接拒绝；不给替代方案，用户会以为是自己环境坏了。
           console.log(chalk.gray('  若提示 externally-managed-environment（PEP 668），二选一：'))
           console.log(chalk.gray('    加 --break-system-packages，或 python3 -m venv ~/.weflow-venv'))
+        } else if (process.platform === 'darwin') {
+          // 真机实测（2026-12-05）：macOS 上 sqlcipher3 能直接 pip 装上，**不需要 brew**。
+          // 之前装不上的真凶是同一批里的 cryptography（最新版要 Rust）导致 pip 整批回滚。
+          console.log(chalk.gray('  推荐: weflow-cli setup   （自建 venv，macOS 上会把 cryptography 钉到 <42）'))
+          console.log(chalk.gray('  手工: python3 -m venv ~/.weflow-venv 然后 ~/.weflow-venv/bin/pip install'))
+          console.log(chalk.gray('          sqlcipher3 html2text zstandard "cryptography<42"'))
         } else {
           console.log(chalk.gray('  pip install sqlcipher3 html2text zstandard cryptography'))
         }
+        // 同一个坑的另一半：包明明装进了别的环境。解释器选择会缓存（见 src/utils/python.ts），
+        // 不点明"你刚装完却还报缺"该怎么查，用户只能怀疑包。
+        console.log(chalk.gray(`  探测用的解释器: ${pythonCommand}`))
+        console.log(chalk.gray('  若你已把依赖装进别的环境（如 venv）却仍报缺失：删掉缓存后重试'))
+        console.log(chalk.gray('    rm ~/.weflow-cli/python-cmd.json   （Windows: del %USERPROFILE%\.weflow-cli\python-cmd.json）'))
+        console.log(chalk.gray('    或让 weflow-cli 自管环境: weflow-cli setup'))
       }
       // 可选依赖
       // 与 optionalDependencies 同源：缺了只是对应功能不可用，
@@ -10472,6 +7082,7 @@ program
         ['PIL', 'pillow'],
         ['requests', 'requests'],
         ['fitz', 'pymupdf'],
+        ['pyzipper', 'pyzipper'],
       ]
       console.log(chalk.white('\n可选依赖（按功能需要，缺了对应命令会提示安装）:'))
       for (const [dep, pkgName] of optDeps) {
@@ -10596,6 +7207,28 @@ program
           // 这一步属于“锦上添花”：跑不起来（没装依赖、脚本缺失）不能把 check 弄挂。
         }
       }
+    // 4.6 联系人名称是否可用：昵称显示成 id 时，用户会以为是"分组/改名"，其实是
+    // 联系人库没打开。这里先给结论，避免他去猜。判断只看"有没有可用密钥"，
+    // 不打开库（打开一次要起 Python，check 不该为它变慢）。
+    {
+      const contactPath = configService.get('contactDbPath')
+      if (!opts.json && contactPath && existsSync(contactPath)) {
+        const hasFieldKey = !!(configService.get('contactKey') && configService.get('contactSalt'))
+        let hasMappedKey = false
+        try {
+          const rawMap = configService.get('dbKeyMap')
+          const map = rawMap ? JSON.parse(String(rawMap)) : {}
+          const header = readFileSync(contactPath).subarray(0, 16).toString('hex')
+          hasMappedKey = Boolean((map as Record<string, string>)[header])
+        } catch { /* 读不到库头就当没有 */ }
+        if (hasFieldKey || hasMappedKey) {
+          console.log(chalk.green('  联系人名称: 可用'))
+        } else {
+          console.log(chalk.yellow('  联系人名称: 未就绪 —— 昵称会显示成 id（运行 weflow-cli dbkey --scan --save）'))
+        }
+      }
+    }
+
     // 5. Databases & extensions
     const dbRows: Array<[string, string, boolean]> = [
       ['消息数据库', configService.get('ntDbPath'), true],
@@ -10780,7 +7413,7 @@ async function showInteractiveMenu() {
   choices.push({ name: '  重新初始化', value: 'init' })
 
   // 显示状态摘要
-  console.log(chalk.cyan('\n🚀 WeFlow CLI v1.5.0\n'))
+  console.log(chalk.cyan(`\n🚀 weflow-cli v${CLI_VERSION}\n`))
   const statusParts: string[] = []
   statusParts.push(hasNtKey ? chalk.green('✓ 数据库') : chalk.yellow('○ 数据库'))
   statusParts.push(hasLogin ? chalk.green('✓ 消息通道') : chalk.gray('○ 消息通道'))
@@ -10806,21 +7439,16 @@ async function showInteractiveMenu() {
     if (sub) await sub.action(opts)
   }
   const runPython = async (scriptName: string, label: string) => {
-    const { execFile } = await import('child_process')
-    const { promisify } = await import('util')
-    const execFileAsync = promisify(execFile)
-    const pkgRoot = resolvePackageRoot()
-    const script = join(pkgRoot, 'scripts', scriptName)
     console.log(chalk.cyan(`正在${label}...\n`))
-    try {
-      const { stdout } = await execFileAsync(getPythonCommand(), [script], {
-        timeout: 600_000, maxBuffer: 50 * 1024 * 1024,
-        env: pythonProcessEnv(),
-      })
-      console.log(stdout)
-    } catch (e: any) {
-      console.error(chalk.red(safeSubprocessError(e, `${label}失败`)))
+    const { runPythonScriptAt } = await import('../src/services/pythonBridge.js')
+    const result = await runPythonScriptAt(join(resolvePackageRoot(), 'scripts', scriptName), [], {
+      timeoutMs: 600_000,
+    })
+    if (result.ok) {
+      if (result.stdout) process.stdout.write(result.stdout.endsWith('\n') ? result.stdout : result.stdout + '\n')
+      return
     }
+    console.error(chalk.red(safeSubprocessError(new Error(result.error ?? '执行失败'), `${label}失败`)))
   }
 
   switch (action) {

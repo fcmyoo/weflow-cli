@@ -81,6 +81,48 @@ print('目标版本存在:', os.environ['V'] in d['versions'])" V="$V"
   且 `dist-tags.latest` 指向它。`npm view` 命中的可能是本地缓存，不可靠。
 - 等待期间该干别的：CI、文档、下一件事。不要在这个点上反复轮询或打扰用户。
 
+### 再实测一次：包大时窗口会明显变长（1.25.0，2026-12-03）
+
+同一套流程，这次是 **747 个文件 / 14.1 MB** 的包：
+
+```
+19:00:57  npm publish        → PUT 202（上传本身花了 30.4 s）
+19:11:46  重发               → 409 previously staged version "1.25.0"
+19:25      registry 查       → 仍然 404（此时 npm status 显示 All Systems Operational）
+```
+
+比上面那次（5–15 分钟）长。记下来是为了下次不被"已经半小时了"吓到：
+**202 之后的等待时间与包体量相关**，判据不变（200 + dist-tags 指向它），期间不要重发。
+
+
+
+## 2.5 发布当天网络会抖：两个源分开等，推送用后台重试
+
+2026-12-03 发 1.26.0 时实测到的三件事，都会让人误判成"发布失败"：
+
+1. **npm 与 GitHub 是两条独立的路。** npm 发布返回 202 后可能几十分钟才上架，
+   期间 `registry.npmjs.org/weflow-cli/<version>` 一直 404；而 GitHub 可能同时在抽风。
+   两者互不影响，不要因为一边慢就重发另一边。
+2. **GitHub 的三种连接各有脾气。** 那天 `git@github.com:22` 直接超时；改走
+   `https://x-access-token:<gh auth token>@github.com/...` 时通时 reset；
+   `gh` 自己的 Go 客户端连 `api.github.com` 报 `TLS handshake timeout`，
+   同一时刻 `curl` 打 REST 却成功（本次那条 issue 评论就是 curl 发出去的）。
+   **判据是"这次连接通不通"，不是"工具坏了"。**
+3. **不要手动反复轮询。** 用后台作业：一个每 60 秒重试 push（成功后顺手推 tag），
+   一个每 90 秒查 registry、上架即触发 `npmmirror` 同步。人去看别的，作业写日志。
+
+```powershell
+# push 重试（后台）
+for ($i=1; $i -le 20; $i++) {
+  git push "https://x-access-token:$token@github.com/<owner>/<repo>.git" master
+  if ($LASTEXITCODE -eq 0) { git push "https://x-access-token:$token@github.com/<owner>/<repo>.git" vX.Y.Z; break }
+  Start-Sleep -Seconds 60
+}
+# registry 监视（后台）：200 就 PUT 一次 syncs
+```
+
+注意：后台 push 推的是**作业运行时**的 HEAD。如果在它成功之后又提交了东西，
+要再推一次——别以为"推送成功"是永久的。
 
 ## 3. 凭据自检
 

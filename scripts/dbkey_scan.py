@@ -25,6 +25,7 @@ import argparse
 import ctypes
 import ctypes.wintypes as wt
 import json
+import nt_common
 import pathlib
 import re
 import sys
@@ -34,6 +35,7 @@ SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
 
 import nt_decrypt as nd
+from _cli import emit  # 方向 4：统一信封（排版与 ensure_ascii 保持原样）
 
 # 4.1.11+ 内存布局里那段 blob 的异或掩码（40 字节；来自公开实现，我们只按它还原字节）
 CIPHER_NAME = b'com.Tencent.WCDB.Config.Cipher'
@@ -205,7 +207,41 @@ def regions(handle):
         addr = base + size
 
 
-def scan(pid, db_paths, time_budget=120.0, progress=None):
+def derive_uncovered(by_salt, verified, passphrase):
+    """内存没扫到的盐，用共享口令派生补全。返回 (新增数, 仍未覆盖的库名列表)。
+
+    为什么需要：有的库客户端**从未打开过**（如 migrate/unspportmsg.db 这种迁移占位库），
+    它的 (key, salt) 不在进程内存里，扫描永远扫不到——但 4.1.12.26+ 的全库共享口令
+    能按它自己的盐派生出钥匙（PBKDF2-HMAC-SHA512 256000 轮，与 nt_common.derive_database_key
+    同一套）。2026-12-03 在维护者机器实测：26 个库扫描命中 25，缺的那一个派生验证通过。
+
+    只收**通过首页 HMAC 校验**的派生结果，不猜；没有口令时原样报告未覆盖的库名，
+    让"25/26"变成可行动的事实而不是一个悬着的数字。
+    """
+    added = 0
+    uncovered = []
+    for salt_hex, paths in by_salt.items():
+        if salt_hex in verified:
+            continue
+        hit = False
+        if passphrase:
+            key = nt_common.derive_key_from_salt(salt_hex, passphrase)
+            for db in paths[:4]:
+                try:
+                    if nd.verify_raw_key_native(key, salt_hex, str(db)):
+                        verified[salt_hex] = {'key': key, 'how': 'passphrase-derived',
+                                              'db': pathlib.Path(db).name}
+                        added += 1
+                        hit = True
+                        break
+                except Exception:
+                    continue
+        if not hit:
+            uncovered.append(pathlib.Path(paths[0]).name)
+    return added, uncovered
+
+
+def scan(pid, db_paths, time_budget=120.0, progress=None, passphrase=''):
     """返回 {ok, key, salt, verifiedAgainst, path, scannedMb, elapsedMs}。"""
     handle = kernel32.OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, False, pid)
     if not handle:
@@ -294,18 +330,23 @@ def scan(pid, db_paths, time_budget=120.0, progress=None):
             by_salt.setdefault(page.hex(), []).append(db)
 
     verified = {}
-    primary = None
     for (key_hex, salt_hex), how in found.items():
         for db in by_salt.get(salt_hex, [])[:4]:
             try:
                 if nd.verify_raw_key_native(key_hex, salt_hex, str(db)):
                     verified[salt_hex] = {'key': key_hex, 'how': how,
                                           'db': pathlib.Path(db).name}
-                    if pathlib.Path(db).name == 'message_0.db':
-                        primary = {'salt': salt_hex, 'key': key_hex}
                     break
             except Exception:
                 continue
+
+    # 内存没覆盖的盐：有共享口令就派生补全（客户端从未打开过的库不在内存里）
+    derived_count, uncovered = derive_uncovered(by_salt, verified, passphrase)
+    primary = None
+    for salt_hex, info in verified.items():
+        if info['db'] == 'message_0.db':
+            primary = {'salt': salt_hex, 'key': info['key']}
+            break
 
     if verified:
         first = next(iter(verified.items()))
@@ -314,6 +355,7 @@ def scan(pid, db_paths, time_budget=120.0, progress=None):
                 'verifiedCount': len(verified), 'saltTotal': len(by_salt),
                 'primary': primary,
                 'keys': {k: v['key'] for k, v in verified.items()},
+                'derivedCount': derived_count, 'uncovered': uncovered,
                 'scannedMb': round(scanned / 1048576.0, 1),
                 'elapsedMs': int((time.time() - started) * 1000),
                 'candidates': len(seen), 'diag': diag}
@@ -321,43 +363,138 @@ def scan(pid, db_paths, time_budget=120.0, progress=None):
     return {'ok': False, 'error': '没有候选通过首页 HMAC 校验',
             'scannedMb': round(scanned / 1048576.0, 1),
             'elapsedMs': int((time.time() - started) * 1000),
-            'candidates': len(seen), 'saltTotal': len(by_salt), 'diag': diag}
+            'candidates': len(seen), 'saltTotal': len(by_salt),
+            'uncovered': uncovered, 'diag': diag}
+
+
+def resolve_db_storage(explicit='', cfg=None):
+    """从显式参数或配置推出 db_storage 目录。返回 (path | None, error)。
+
+    不要求任何标准目录名/标准位置，按**结构**认：
+    - db_storage 本身，或它里面的任意子目录 / .db 文件（向上找 db_storage 祖先）
+    - 账号目录（里面有 db_storage；目录名不必是 wxid_*，自定义微信号就长这样）
+    - 数据根（里面有账号目录；名字不必叫 xwechat_files，位置任意盘任意深度）
+    - 根的上一级（再往下找一层，如 D:\\...\\Wechat 而不是 ...\\Wechat\\xwechat_files）
+    多账号时按配置 wxid 精确选中。
+
+    旧写法只认 `wxid_*` 前缀 + 默认布局，自定义微信号/自定义数据目录上直接推空，
+    脚本没扫内存就 exit 1 —— issue #9/#13 第二轮"内存扫描也没命中: 未知原因"
+    的来源。
+    """
+    cfg = cfg if cfg is not None else {}
+
+    def accounts_under(p):
+        try:
+            return sorted(c for c in p.iterdir()
+                          if c.is_dir() and (c / 'db_storage').is_dir())
+        except OSError:
+            return []
+
+    def from_root(root):
+        if not root:
+            return None
+        p = pathlib.Path(root)
+        if p.is_file():
+            p = p.parent
+        if not p.is_dir():
+            return None
+        # 指到库内（message/ 或某个 .db）：向上找 db_storage 祖先，最多 6 层
+        # （与 nt_decrypt._normalize_nt_root 的同款上限）
+        cur = p
+        for _ in range(6):
+            if cur.name == 'db_storage' and cur.is_dir():
+                return cur
+            parent = cur.parent
+            if parent == cur:
+                break
+            cur = parent
+        if (p / 'db_storage').is_dir():
+            return p / 'db_storage'
+        accts = accounts_under(p)
+        if not accts:
+            # 再往下一层：给的可能是根的父目录。收集所有子目录里的账号，
+            # 让 wxid 偏好跨多个根仍然生效。
+            try:
+                children = sorted(c for c in p.iterdir() if c.is_dir())
+            except OSError:
+                children = []
+            for c in children:
+                accts.extend(accounts_under(c))
+        if not accts:
+            return None
+        wxid = str(cfg.get('wxid') or '')
+        if wxid:
+            for c in accts:
+                if c.name == wxid:
+                    return c / 'db_storage'
+        return accts[0] / 'db_storage'
+
+    if explicit:
+        got = from_root(explicit)
+        if got:
+            return got, ''
+        return None, ('找不到 db_storage（--db-storage 可指向 db_storage、账号目录、'
+                      '数据根或它们的上下级目录，其中要有 <账号>/db_storage 结构）')
+
+    got = from_root(cfg.get('dbPath'))
+    if got:
+        return got, ''
+    # 配置没有可用 dbPath 时退回常见位置（老安装的默认布局）
+    home = pathlib.Path.home()
+    for cand in (home / 'xwechat_files',
+                 home / 'Documents' / 'xwechat_files',
+                 home / '文档' / 'xwechat_files'):
+        got = from_root(cand)
+        if got:
+            return got, ''
+    return None, ('找不到 db_storage（配置里没有可用的 dbPath，常见位置也没有；'
+                  '可用 --db-storage 显式指定账号的 db_storage 目录）')
 
 
 def main():
     ap = argparse.ArgumentParser(description='扫微信进程内存提取数据库密钥（不依赖 Hook）')
-    ap.add_argument('--db-storage', default='', help='账号的 db_storage 目录（默认从配置推）')
+    ap.add_argument('--db-storage', default='',
+                    help='db_storage / 账号目录 / 数据根或其上下级目录（默认从配置推）')
     ap.add_argument('--time-budget', type=float, default=120.0, help='扫描时间上限（秒）')
     ap.add_argument('--show-key', action='store_true', help='完整打印密钥（默认打码）')
     ap.add_argument('--json', action='store_true')
     args = ap.parse_args()
 
-    if args.db_storage:
-        storage = pathlib.Path(args.db_storage)
-    else:
-        from _utils import load_config
-        cfg = load_config()
-        root = pathlib.Path(cfg.get('dbPath') or '').parent
-        acct = next((p for p in (root / 'xwechat_files').glob('wxid_*') if p.is_dir()), None)
-        storage = acct / 'db_storage' if acct else None
+    from _utils import load_config, decrypt_lock
+    cfg = load_config()
+    storage, reason = resolve_db_storage(args.db_storage, cfg)
     if not storage or not storage.exists():
-        print(json.dumps({'success': False, 'error': '找不到 db_storage'}, ensure_ascii=False))
+        emit({'success': False, 'ok': False, 'error': reason})
         sys.exit(1)
 
-    dbs = sorted(storage.rglob('*.db'))[:40]
+    # 全部库都进校验（原来 [:40] 截断：分片多的账号会漏掉后面的库，且无任何提示）
+    dbs = sorted(storage.rglob('*.db'))
     if not dbs:
-        print(json.dumps({'success': False, 'error': 'db_storage 里没有 .db'}, ensure_ascii=False))
+        emit({'success': False, 'ok': False, 'error': 'db_storage 里没有 .db'})
         sys.exit(1)
+
+    # 共享口令（有就带上）：内存扫不到的库（客户端从未打开过）靠它派生补全
+    passphrase = ''
+    for key_name in ('favPassphrase', 'decryptKey'):
+        raw = cfg.get(key_name) or ''
+        if not raw:
+            continue
+        try:
+            passphrase = decrypt_lock(raw) if raw.startswith('lock:') else raw
+        except Exception:
+            passphrase = ''
+        if passphrase:
+            break
 
     pids = find_weixin_pids()
     if not pids:
-        print(json.dumps({'success': False, 'error': '没有 Weixin.exe 在运行'}, ensure_ascii=False))
+        emit({'success': False, 'ok': False, 'error': '没有 Weixin.exe 在运行'})
         sys.exit(1)
 
     result = {'success': False, 'error': '扫描未命中'}
     best = None
     for pid in pids[:4]:
-        r = scan(pid, dbs, args.time_budget)
+        r = scan(pid, dbs, args.time_budget, passphrase=passphrase)
         if r.get('ok'):
             result = dict(r, success=True, pid=pid)
             best = None
@@ -375,9 +512,9 @@ def main():
         result['keyMasked'] = key[:6] + '…' + key[-4:]
         if not args.show_key:
             result.pop('key', None)
-        print(json.dumps(result, ensure_ascii=False))
+        emit(result)
         return
-    print(json.dumps(result, ensure_ascii=False))
+    emit(result)
     sys.exit(1)
 
 

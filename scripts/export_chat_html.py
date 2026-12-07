@@ -50,6 +50,8 @@ BUILTIN_EMOJI_DIR = os.path.join(os.path.dirname(__file__), '..', 'resources', '
 # The table is derived from the artwork actually present in BUILTIN_EMOJI_DIR
 # rather than hand-maintained: adding a PNG named after the face is enough.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _cli import emit  # noqa: E402  方向 4：统一信封（必须晚于 sys.path.insert）
+from _wxpaths import first_kvcomm_dir  # noqa: E402  （kvcomm 的平台差异见该模块注释）
 try:
     import wechat_emoji
     BUILTIN_EMOJI_MAP = {f'[{name}]': name for name in wechat_emoji.IMAGE_FACES}
@@ -606,8 +608,11 @@ def resolve_v2_media_key(account_dir, own_wxid='', kvcomm_dir=''):
     if not account_dir:
         return None
     if not kvcomm_dir:
-        appdata = os.environ.get('APPDATA', '')
-        kvcomm_dir = os.path.join(appdata, 'Tencent', 'xwechat', 'net', 'kvcomm')
+        # 平台差异（Windows %APPDATA% / macOS 沙箱容器）由 _wxpaths 统一解析；
+        # 一个都不存在时返回空串，让下面的 listdir 走 OSError 分支（= 解不出来），
+        # 而不是拿一条相对路径去误判成"客户端换了算法"。
+        found = first_kvcomm_dir()
+        kvcomm_dir = str(found) if found else ''
     try:
         codes = sorted({
             int(match.group(1))
@@ -2708,7 +2713,10 @@ def _load_existing_manifest(manifest_path, out_dir):
     try:
         with open(manifest_path, 'r', encoding='utf-8') as handle:
             data = json.load(handle)
-    except (OSError, ValueError):
+    except (OSError, ValueError) as exc:
+        # **别静默**：读不到清单会被当成「没有清单」，然后**覆盖写**——
+        # 本函数注释里那次事故（585 条被 150 条盖掉）就是这个形状。
+        print(f'[WARN] 读取已有清单失败，将从头写（可能覆盖已有条目）: {exc}', file=sys.stderr)
         return {}
     messages = data.get('messages') if isinstance(data, dict) else None
     if not isinstance(messages, dict):
@@ -3050,7 +3058,7 @@ def main():
             with open(filepath, 'w', encoding='utf-8') as f:
                 f.write(build_empty_html(args.talker, args.date, args.name or args.talker))
             print(f"No messages found for {args.date}; wrote empty date-scoped page")
-            print(json.dumps({"success": True, "total": 0, "parts": 1, "files": [filepath]}))
+            emit({"success": True, "total": 0, "parts": 1, "files": [filepath]}, ensure_ascii=True)
             conn.close()
             return
         print("No messages found!")
@@ -3150,11 +3158,11 @@ def main():
         print(f"Assets: {len(manifest)} media item(s), {FILE_ASSET_STATE['written']} document(s) "
               f"({FILE_ASSET_STATE['unavailable']} unavailable, {FILE_ASSET_STATE['copied']} new) "
               f"({asset_new} new) -> {assets_name}")
-        print(json.dumps({"success": True, "total": len(formatted),
+        emit({"success": True, "total": len(formatted),
                           "files": [os.path.join(args.out, assets_name)], "format": "assets",
                           "media": media_json_summary(media_items, media_report_path, manifest,
                                                       asset_new, assets_name)},
-                         ensure_ascii=False))
+                         ensure_ascii=False)
         conn.close()
         return
     if args.format == 'md':
@@ -3168,11 +3176,11 @@ def main():
         print(f"Markdown: {len(formatted)} message(s), {asset_total} media item(s), "
               f"{FILE_ASSET_STATE['written']} document(s) ({FILE_ASSET_STATE['unavailable']} unavailable, "
               f"{FILE_ASSET_STATE['copied']} new) ({asset_new} new) -> {os.path.basename(md_path)}")
-        print(json.dumps({"success": True, "total": len(formatted), "parts": 1,
+        emit({"success": True, "total": len(formatted), "parts": 1,
                           "files": [md_path], "format": "md",
                           "media": media_json_summary(media_items, media_report_path, manifest=None,
                                                       asset_new=asset_new, assets_dir=assets_name)},
-                         ensure_ascii=False))
+                         ensure_ascii=False)
         conn.close()
         return
 
@@ -3222,13 +3230,13 @@ def main():
     # The four original keys are untouched; `media` is purely additive and the
     # one existing consumer (src/services/exportService.ts) ignores it.
     # 三种格式（html/md/assets）用**同一个** media_json_summary，词汇与计数不再各说各话。
-    print(json.dumps({
+    emit({
         "success": True,
         "total": total,
         "parts": len(html_files),
         "files": html_files,
         "media": media_json_summary(media_items, media_report_path),
-    }))
+    }, ensure_ascii=True)
 
 
 _PHASE_T0 = time.time()

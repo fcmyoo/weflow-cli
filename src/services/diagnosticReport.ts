@@ -89,6 +89,58 @@ export function redactForReport(text: string): string {
 }
 
 /** 把输入翻成结论。返回按严重度排好序的清单（同级别保持发现顺序）。 */
+/**
+ * `sqlcipher3` 的安装提示**按平台给**——同一个包名在三个平台上完全不同的事：
+ *
+ * - Windows：有预编译轮子，`pip install sqlcipher3` 就完事（不需要自己编 OpenSSL）。
+ * - macOS：**没有**可用的预编译轮子（2026-12-05 真机实测 Ventura 13.7.8 + 系统 Python 3.9.6，
+ *   `sqlcipher3-binary` 报 No matching distribution），必须先 `brew install sqlcipher`
+ *   让它找到 `sqlcipher.h` 再编译，还需要 Command Line Tools。
+ * - Linux：同理要 `libsqlcipher-dev`；Debian/Ubuntu 新版还要绕 PEP 668。
+ *
+ * 写一条通用文案的代价：照着做的人卡在"找不到 sqlcipher.h"，而那句话看起来像是我们脚本坏了。
+ */
+export function sqlcipherInstallHint(platform: string = process.platform): string {
+  if (platform === 'darwin') {
+    // 2026-12-05 真机（Ventura 13.7.8 / x86_64 / 系统 Python 3.9.6）实测纠正了一件事：
+    // **macOS 上并不需要先 `brew install sqlcipher`** —— `pip install sqlcipher3` 能装上
+    // （0.6.5 带 `_sqlite3.cpython-39-darwin.so`）。之前"装不上"的真实原因是同一批里的
+    // `cryptography` 最新版要 Rust、编译失败后 pip **整批一个都不装**。
+    // 所以正确的指引是：用自带 venv 的 setup（它会钉 `cryptography<42`），别让人去装 brew。
+    return 'macOS 上直接跑 `weflow-cli setup`：它建 `~/.weflow-cli/venv`、把 pip 升到最新、'
+      + '并且只在 macOS 上把 `cryptography` 钉到 42 以下（最新版没有 cp39 轮子、会去编 Rust 然后失败）。'
+      + '装完 `weflow-cli check` 复核。手工装时用：`python3 -m venv ~/.weflow-venv && '
+      + '~/.weflow-venv/bin/pip install sqlcipher3 html2text zstandard "cryptography<42"`。'
+  }
+  if (platform === 'linux') {
+    return '先 `sudo apt install libsqlcipher-dev`（或发行版对应包），再 `pip3 install --user sqlcipher3`；'
+      + '新版 Debian/Ubuntu 若报 externally-managed-environment，改用 `python3 -m venv`。'
+  }
+  return '运行 `pip install sqlcipher3`；Windows 上装的是预编译轮子，不需要自己编 OpenSSL。'
+}
+
+/**
+ * "还没初始化 / 没有密钥"时该做什么——**按平台**，与 `src/utils/unconfiguredHint.ts` 同一个事实基础。
+ *
+ * 为什么这条要单独抽：macOS 上 `init` 能发现目录与账号，但取密钥那一步必停
+ * （本平台没有自动提取）。报告里再写"运行 weflow-cli init，并保持微信已登录、不要退出"，
+ * 用户照做只会回到同一个结论页——而且"保持登录"这句在 macOS 上是反的（那条路要的是
+ * **退出再重新登录**才触发口令派生）。
+ */
+export function initAdvice(platform: string = process.platform): string {
+  if (platform === 'darwin') {
+    return 'macOS 没有自动提取：用 `weflow-cli capture-passphrase` 抓口令'
+      + '（lldb 断在 CCKeyDerivationPBKDF 上；微信带 Hardened Runtime，需在恢复模式临时 `csrutil disable`，'
+      + '抓的时候要在微信里**退出登录 → 重新登录**一次），或者从 Windows 机器复制 decryptKey 后 '
+      + '`weflow-cli config set decryptKey <64位密钥>`。'
+  }
+  if (platform === 'linux') {
+    return 'Linux 4.1.12.26+ 不再支持自动提取：用 `weflow-cli capture-passphrase`'
+      + ' 抓共享口令（需要在微信里退出登录 → 重新登录），或 `weflow-cli fav set-key --passphrase <64位hex>` 后重跑 `weflow-cli init`。'
+  }
+  return '运行 `weflow-cli init`，并保持微信已登录、不要退出。'
+}
+
 export function diagnose(input: DiagnosticInput): DiagnosticFinding[] {
   const out: DiagnosticFinding[] = []
   const required = input.dependencies.required || {}
@@ -105,7 +157,9 @@ export function diagnose(input: DiagnosticInput): DiagnosticFinding[] {
     out.push({
       level: 'blocker',
       title: '缺少 sqlcipher3（Python 装了，但解不了加密库）',
-      hint: '运行 `pip install sqlcipher3`；Windows 上装的是预编译轮子，不需要自己编 OpenSSL。',
+      // 用报告里记的平台，而不是当前进程的平台：贴到 issue 里的报告可能来自另一台机器，
+      // 那台机器该跑的命令与生成报告的这台不同。
+      hint: sqlcipherInstallHint(input.platform || process.platform),
     })
   }
 
@@ -122,7 +176,7 @@ export function diagnose(input: DiagnosticInput): DiagnosticFinding[] {
     out.push({
       level: 'blocker',
       title: '还没有初始化（配置里没有可用的数据目录/密钥）',
-      hint: '运行 `weflow-cli init`，并保持微信已登录、不要退出。',
+      hint: initAdvice(input.platform || process.platform),
     })
   } else if (!input.configuration.messageDatabase) {
     out.push({
@@ -136,7 +190,9 @@ export function diagnose(input: DiagnosticInput): DiagnosticFinding[] {
     out.push({
       level: 'blocker',
       title: '配置里没有任何数据库密钥/口令（读不出数据是必然的）',
-      hint: '运行 `weflow-cli init`；之前失败过就先 `weflow-cli config forget-keys --yes` 再重来。',
+      // 平台化的下一步 + 一条平台无关的兜底（这条对"上次 init 半途失败"的人仍然有效）
+      hint: initAdvice(input.platform || process.platform)
+        + ' 之前失败过就先 `weflow-cli config forget-keys --yes` 再重来。',
     })
   }
 
@@ -164,10 +220,18 @@ export function diagnose(input: DiagnosticInput): DiagnosticFinding[] {
       })
     }
     if (client.compatibility?.verdict === 'newer-than-verified') {
+      // macOS 上这条要说得更具体：4.2.1 已经在真机上实测过"目录/账号/版本/图片解密"，
+      // 没验证的只有"读库"（那需要用户自己的口令）。否则用户会把"版本更新"当成
+      // "整条链路都不可靠"，反而不敢用。
+      const extra = (input.platform || process.platform) === 'darwin'
+        ? 'macOS 上这条版本已经在真机实测过数据目录发现、账号扫描、版本探测与图片解密'
+          + '（都正常）；没有验证的只有"读库"——那一步需要你自己提供口令。'
+        : ''
       out.push({
         level: 'warning',
         title: `本机微信（${client.version}）比本版本验证过的 ${client.compatibility.verifiedVersion} 更新`,
-        hint: '如果读不出数据，先怀疑版本变化——去 GitHub 看有没有更新版本的 weflow-cli，'
+        hint: (extra ? extra + ' ' : '')
+          + '如果读不出数据，先怀疑版本变化——去 GitHub 看有没有更新版本的 weflow-cli，'
           + '或把这份报告贴进 issue（版本差就是第一条线索）。',
       })
     }
@@ -192,6 +256,76 @@ function depLine(label: string, deps: Record<string, boolean> | undefined): stri
   const entries = Object.entries(deps || {})
   if (!entries.length) return `${label}: （无）`
   return `${label}: ` + entries.map(([name, ok]) => `${name} ${ok ? '✓' : '✗'}`).join(' / ')
+}
+
+/**
+ * 「下一步可以直接复制执行」的那几条命令。
+ *
+ * 为什么值得单独做：结论段已经把"卡在哪"说清楚了，但用户读完还要自己去文档里找命令——
+ * 真机上（macOS 2026-12-05）我自己就来回翻了三次。这里按**当前状态**裁出最小的一组，
+ * 平台差异（macOS 没有自动取密钥、Linux 要装 C 库）都按平台给。
+ *
+ * 返回空数组表示"没发现要做的"，调用方不该硬凑命令。
+ */
+export function nextSteps(input: DiagnosticInput): string[] {
+  const platform = input.platform || process.platform
+  const steps: string[] = []
+  const missing = Object.entries(input.dependencies.required || {})
+    .filter(([, ok]) => !ok).map(([name]) => name)
+
+  // 1) 环境不齐：先修环境，后面的命令才有意义
+  if (!input.python.available || missing.length) {
+    steps.push('weflow-cli setup')
+    if (missing.includes('sqlcipher3') && platform === 'linux') {
+      steps.push('sudo apt install libsqlcipher-dev   # 装完再跑一次 weflow-cli setup')
+    }
+    steps.push('weflow-cli check            # 再看一次，确认依赖齐了')
+    return steps
+  }
+
+  // 2) 没密钥：**先给取密钥的路，再 init**。
+  //    真机（macOS 2026-12-05）上验过一次顺序错：清掉密钥之后 `initialized` 也变成 false，
+  //    于是落到"先 init"，而 mac 上 `init` 自己不会取密钥——用户跑完 init 还是卡在同一步。
+  //    Windows 不同：init 会尝试自动捕获，所以那边"先 init"是对的。
+  if (!input.keys.messageKeyConfigured) {
+    if (platform === 'darwin') {
+      steps.push('weflow-cli capture-passphrase   # 需临时关 SIP，并在微信里退出登录后重新登录一次')
+      steps.push('weflow-cli config set decryptKey <64位密钥>     # 或者从 Windows 机器的 WeFlow 配置复制这条')
+    } else if (platform === 'linux') {
+      steps.push('weflow-cli capture-passphrase   # 需要在微信里退出登录后重新登录一次')
+      steps.push('weflow-cli fav set-key --passphrase <64位hex>  # 或者手动提供共享口令')
+    }
+    steps.push('weflow-cli init')
+    steps.push('weflow-cli sessions --json')
+    return steps
+  }
+
+  // 3) 配置指向的消息库不存在：这是"配置写了但文件没了"（换账号、挪过目录）。
+  //    真机上就是这样：报告说"卡住了：消息库不存在"，而下一步若给 `sessions --json`
+  //    那条命令必然失败——属于给了一个假的下一步。
+  if (!input.configuration.messageDatabase) {
+    steps.push('weflow-cli init --refresh    # 重新识别数据目录（换过微信账号时尤其需要）')
+    steps.push('weflow-cli check --report')
+    return steps
+  }
+
+  // 3.5) 有库有密钥但没初始化完（少见）：补一次 init
+  if (!input.configuration.initialized) {
+    steps.push('weflow-cli init')
+    steps.push('weflow-cli check --report')
+    return steps
+  }
+
+  // 4) 客户端没在跑：读已解密的库不需要它，但版本与目录会判不出来
+  if (input.wechatClient && !input.wechatClient.running) {
+    steps.push('# 微信没在运行——先启动并登录；读已配置好的库不需要它，但版本与数据目录会判不出来')
+    steps.push('weflow-cli check --report')
+    return steps
+  }
+
+  // 5) 都齐了：给一条验证命令，别让人对着报告发呆
+  steps.push('weflow-cli sessions --json')
+  return steps
 }
 
 /**
@@ -228,9 +362,16 @@ export function renderDiagnosticReport(input: DiagnosticInput): string {
       const word = v === 'verified' ? '就是验证过的版本'
         : v === 'newer-than-verified' ? '比验证过的更新（读不出数据先怀疑这里）'
         : v === 'older-than-verified' ? '比验证过的更旧（一般兼容）'
-        : (process.platform === 'win32'
+        // 版本探测现在**三个平台都有**：Windows 读进程模块，macOS 读
+        // `WeChat.app/Contents/Info.plist`，Linux 读 `~/.xwechat/uh/uh.dat`。
+        // 原来这里写"版本探测仅支持 Windows"，在 mac 上会让人以为永远拿不到版本。
+        // 用 `input.platform` 而不是 `process.platform`：报告里其它平台化文案都这样，
+        // 否则测试里注入 'darwin' 会拿到 Windows 那句话（本机第一次就是这么红的）。
+        : ((input.platform || process.platform) === 'win32'
             ? '无法判定（微信没在运行或探测失败）'
-            : `无法判定（版本探测仅支持 Windows，当前平台 ${process.platform}）`)
+            : (input.platform || process.platform) === 'darwin'
+              ? '无法判定（没读到 /Applications/WeChat.app/Contents/Info.plist；客户端未安装或路径不同）'
+              : '无法判定（没读到 ~/.xwechat/uh/uh.dat；客户端未安装或路径不同）')
       say(`与本版本的关系: ${word}（本版本验证过 ${client.compatibility.verifiedVersion}，${client.compatibility.verifiedAt}）`)
     }
     if (client.dataDirs?.length) say(`客户端自报数据目录: ${client.dataDirs.join('、')}`)
@@ -252,6 +393,12 @@ export function renderDiagnosticReport(input: DiagnosticInput): string {
     say(`${i + 1}. [${LEVEL_LABEL[f.level]}] ${f.title}`)
     say(`   → ${f.hint}`)
   })
+  const steps = nextSteps(input)
+  if (steps.length) {
+    say()
+    say('【下一步】（按当前状态裁出来的，可直接复制执行）')
+    steps.forEach((step, i) => say(`  ${i + 1}. ${step}`))
+  }
   if (input.lastError) {
     say()
     say('【最近一次报错原文】')

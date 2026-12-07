@@ -177,6 +177,44 @@ weflow-cli messages "联系人A" -n 10
 
 看到 `WCDB 初始化失败: -1006` 时，先不要反复登录或删除全部配置。先运行 `check`，确认 Python、数据路径和 NT 数据库状态；然后检查 `config show` 是否只显示“已设置”，不要把密钥复制到 Issue 或日志中。若配置失效，再按第二节执行 `init --refresh`。
 
+### 关键词检索（`search-messages`）
+
+```powershell
+weflow-cli search-messages -q "研究生准入"                 # 全部会话、默认 20 条
+weflow-cli search-messages -q "部署 上线" --since 30d       # 多词是 OR，限最近 30 天
+weflow-cli search-messages -q "合同" --scope chatroom       # 只看群聊（private / official 同理）
+weflow-cli search-messages -q "会议" --talker "环境学院"   # 只在名字含"环境学院"的会话里找
+weflow-cli search-messages -q "合同" --with-text            # 带正文（每条 ≤1500 字）
+weflow-cli search-messages -q "报表" --with-media           # 标出是图片/文件/语音
+weflow-cli search-messages -q "纪要" --expand-forward       # 合并转发展开成条目
+weflow-cli search-messages -q "PhD Student" --all   # 所有词都要命中（默认是任一）
+weflow-cli search-messages -q "会议 招聘" --sort relevance # 按命中词数排，而不是时间
+```
+
+数据来自微信自带的 **明文全文索引**（`message_fts.db`），不解密消息分片，本机实测
+4 张分表约 **140–210 ms**；`--with-media` / `--expand-forward` 才会按需打开对应分片。
+
+**覆盖范围**：微信的索引不收录纯媒体消息（图片/语音/视频/文件内容），本机实测
+**74,580 / 100,763 = 74.0%**。要覆盖到 100%，建一次本地补充索引：
+
+```powershell
+weflow-cli search-messages --build-index        # 首次约 1-2 秒；按消息库变更自动重建
+weflow-cli search-messages --index-status      # 看条数与是否过期
+```
+
+建完后检索会把两边命中合并去重，`coverage` 变成 100%，**按文件名找文件**（如
+`-q "行测-试卷"`）也能命中了。索引存在 `~/.weflow-cli/search-index.db`（本机明文
+SQLite，只存可检索文本与类型，不存图片/二进制）；删掉它即回到"只有微信 FTS"的状态。
+
+**注意**：每次检索都会在输出里带一行 `索引覆盖 …`；`--json` 里是
+`coverage` 字段。要按文件名找文件，命中靠的是消息里带的文件名文本，不是文件内容。
+
+两条边界：
+
+- **纯本地、不出网**。同义改写查不到是设计如此（只做字面匹配）；要"按意思找"用助手里的
+  `search_chats`（会让判断模型挑词）或 `search_semantic`（需要索引）
+- **图片只报类型**，不回传二进制；要取图用 `export` 或 `media`
+
 ## 4. 导出聊天记录
 
 ```powershell
@@ -2268,6 +2306,33 @@ weflow-cli check --report
 | `daily --dry-run` 不识别 | 确认使用的是当前源码或最新发布包；当前源码支持该参数，旧 npm 包可能落后。 |
 | 阅读器打不开 | 使用 `daily-server --date YYYY-MM-DD --open`，不要直接双击 `file://` 页面。 |
 | 图片或表情串错 | 保留原始数据库和导出日志，反馈脱敏后的消息类型、版本和最小复现；不要提交真实媒体。 |
+
+> 上面的命令示例是 **Windows（PowerShell）** 写法。macOS / Linux 上把
+> `%APPDATA%
+pm
+ode_modules\weflow-cli` 换成 `$(npm root -g)/weflow-cli`，
+> `python` 换成 `python3`（或用 venv 里的解释器）。macOS 专属的那几条见下一节。
+
+### macOS：真机上踩过的这几条
+
+每一条都是 2026-12-05 在真机（Intel / Ventura 13.7.8 / 微信 4.2.1）上**实际撞到**并处理过的，
+现象照抄、处理照做即可。
+
+| 现象 | 原因 | 处理 |
+| --- | --- | --- |
+| `check` 说"还没有初始化"/"没有任何密钥"，但微信明明登录着 | macOS 上**没有自动提取密钥的路径**（不像 Windows 能读进程内存） | 三选一：`capture-passphrase`（要临时关 SIP）、从 Windows 机器复制 `decryptKey` 后 `config set decryptKey <64位>`、或先只看外部源（`daily --rss-feed`） |
+| `dbkey` 跑下去**没有任何输出也不退出** | 两条实现都依赖 Windows 的 `tasklist`/`powershell.exe`；以前没有平台门，于是卡在"子进程起不来 + 交互确认等 stdin" | 已修：直接说"这条命令在当前平台上不可用"并指向 `capture-passphrase`；`--dry-run` 仍可看预览 |
+| `setup` 打印"已存在，跳过（--recreate 可重建）"，随后每一步都 `spawn …/venv/bin/python ENOENT` | venv 目录在、解释器不在（上一次安装被打断，或同时跑了两个 `setup`） | 已修：会明确报 `VENV_INCOMPLETE`。手动处理：`weflow-cli setup --recreate` |
+| `pip install cryptography` 卡很久后报 `Failed to build installable wheels …`，最后"什么都没装上" | 最新版 `cryptography` 在 macOS/CPython 3.9 上没有轮子，会去编 Rust（CLT 里没有 Rust）；而 **pip 一旦有包失败就整批回滚** | 用 `weflow-cli setup`（它把 `cryptography` 钉到 `<42`，并把 `sqlcipher3` 单独一批装）；手工装见 `docs/MACOS.md` |
+| `capture-passphrase` 报 attach 被拒 | 微信带 Hardened Runtime，SIP 挡着读取它的内存 | 恢复模式里 `csrutil disable` → 重启 → **退出微信再重新登录一次**（口令在登录时才算）→ 跑命令 → `csrutil enable` 恢复 |
+| `panel` 打印"没找到 Electron，也没找到 Edge/Chrome"，只给一个地址 | 机器上没有任何 Chromium 系浏览器（macOS 上不看 `Program Files`） | 已修：会**用系统默认浏览器打开**；地址里是一次性口令，**60 秒内有效**，过期后打开是 401（不是 bug），重跑 `panel` 拿新的 |
+| `daily-server --open` 打开的页面是"无法连接到服务器" | 以前"先开浏览器、再起服务"，浏览器拿到的端口还没监听 | 已修：先 spawn、有界轮询 `/api/status` 就绪后再打开（最多约 5 秒） |
+| 在交互确认（`(y/N)`）上按 Ctrl+C，屏幕吐出一整段 `ExitPromptError … at @inquirer/core/…` 堆栈 | `inquirer` 把 Ctrl+C 变成 rejected promise，多数命令没接 | 已修：一句话「已取消，未做任何改动。」+ 退出码 130 |
+| `check` 显示 `Python: … (/usr/bin/python3)`，但依赖装在别处 | 解释器选择会缓存到 `~/.weflow-cli/python-cmd.json`，venv 建好后仍指着旧的 | `rm ~/.weflow-cli/python-cmd.json`，再 `weflow-cli check`（会重新探测） |
+| 找不到数据目录 | macOS 的微信数据在沙箱容器里，不在 `~/Documents` | 正常会自动发现 `~/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files`；异常时用 `init --path <目录>` 指过去 |
+
+> 标"已修"的几条都是本次维护在真机上修完并复验过的；`check --report` 会把当前判定与下一步
+> 直接写在结论里，遇到问题先跑它。
 
 ### 重装 / 升级微信客户端（Windows）
 

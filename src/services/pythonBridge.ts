@@ -86,6 +86,71 @@ export function setScriptRunner(next: ScriptRunner | null): void {
   runner = next ?? realRunner
 }
 
+/**
+ * 跑脚本并**原样**给出 stdout —— CLI 命令用的是这条路。
+ *
+ * 与 `runPythonJson` 的分工：那个给工具用（要解析 JSON 判断成败），这个给人读的命令用
+ * （脚本自己打印的表格/提示要一字不改地转发）。两者共用同一个 runner 与同一套超时/env，
+ * 所以「调 Python」在仓库里只有一条实现——这正是 pythonBridge 存在的理由。
+ *
+ * 失败**不抛异常**：超时与退出码分开报，由调用方决定怎么呈现。
+ */
+export interface ScriptOutput {
+  ok: boolean
+  stdout: string
+  stderr: string
+  code: number | null
+  error?: string
+}
+
+/**
+ * 与 `runPythonScript` 同一条路，但收**绝对路径**。
+ *
+ * 存在理由：CLI 里有两个内部 helper 手里已经是 `join(pkgRoot, 'scripts', x)`，
+ * 硬把它们改成裸文件名要动调用点；而"按路径跑"本身也是有意义的能力（仓库外脚本）。
+ */
+export async function runPythonScriptAt(
+  scriptAbsPath: string, args: string[],
+  options: { timeoutMs?: number; stdin?: string; env?: Record<string, string> } = {},
+): Promise<ScriptOutput> {
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
+  let run: ScriptRun
+  try {
+    run = await runner(scriptAbsPath, args, { timeoutMs, stdin: options.stdin, env: options.env })
+  } catch (error: any) {
+    return { ok: false, stdout: '', stderr: '', code: null,
+             error: String(error?.message ?? error).slice(0, 200) }
+  }
+  return {
+    ok: run.code === 0,
+    stdout: run.stdout,
+    stderr: run.stderr,
+    code: run.code,
+    error: run.code === 0 ? undefined : `脚本退出码 ${run.code}`,
+  }
+}
+
+export async function runPythonScript(
+  script: string, args: string[],
+  options: { timeoutMs?: number; stdin?: string; env?: Record<string, string> } = {},
+): Promise<ScriptOutput> {
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
+  let run: ScriptRun
+  try {
+    run = await runner(scriptPath(script), args, { timeoutMs, stdin: options.stdin, env: options.env })
+  } catch (error: any) {
+    return { ok: false, stdout: '', stderr: '', code: null,
+             error: String(error?.message ?? error).slice(0, 200) }
+  }
+  return {
+    ok: run.code === 0,
+    stdout: run.stdout,
+    stderr: run.stderr,
+    code: run.code,
+    error: run.code === 0 ? undefined : `脚本退出码 ${run.code}`,
+  }
+}
+
 /** 脚本路径：一律相对包根下的 `scripts/`，不给调用方自己拼路径的自由 */
 export function scriptPath(name: string): string {
   return join(resolvePackageRoot(import.meta.url), 'scripts', name)
@@ -127,6 +192,14 @@ export async function runPythonJson<T = any>(
   const stderrTail = run.stderr.trim().split(/\r?\n/).filter(Boolean).slice(-3).join(' | ').slice(0, 300)
 
   if (run.code !== 0) {
+    // 脚本已经按统一信封给了结构化错误（`_cli.fail` 的 `{"success": false, "error": …}`）：
+    // 用它，别让调用方只看到"退出码 1"。这是 issue #20 的实际形态 ——
+    // `route_cards.py` 把"还没有卡片索引，先跑 …"打到 stderr，而工具层按"stderr 不带异常字样
+    // 就不当原因"的规则把它丢了，用户最后看到的是「脚本退出码 1」，无从下手。
+    if (parsed.ok && parsed.data && typeof parsed.data === 'object'
+        && typeof parsed.data.error === 'string' && parsed.data.error.trim()) {
+      return { ok: false, error: String(parsed.data.error).slice(0, 300), stderr: stderrTail }
+    }
     return { ok: false, error: `脚本退出码 ${run.code}`, stderr: stderrTail }
   }
   if (!parsed.ok) {

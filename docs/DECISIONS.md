@@ -7139,3 +7139,295 @@ MCP 工具取 `mcp/server.mjs` 的 `name:` 字段；**不用 `--help` 的输出*
 **边界不变**：视角修的是「说事的角度」，不是「读得准」。`focus` 读车牌仍会错（见 D-226）。
 
 **适用范围**：本条只在本 fork 生效，不向上游提交。
+
+> **合并说明（2026-12-07）**：D-218 及之后的编号在本 fork 与上游各自独立演进，存在编号撞车但内容不同。两侧记录均按原文保留；引用时请注明来自 fork 还是上游。
+## D-228: 复盘：8 条红线守卫独立于 `guardsEnabled()`——试过，回退
+
+**Decision.** 8 条"不许编造/冒充/反向编造"的守卫保持挂在 `guardsEnabled()` 下（默认关，D-195），
+不改成默认生效；红线仍只由判据结构性的两条（D-210、D-205）承担。
+
+**Reason.** 实测两轮都更差（92.45% → 88.68% / 90.57%），且是**事后概率性顶回**：
+重答可能换一种错法，`empty-database-degrades` 两轮都因此新增失败。详见下面复盘。
+
+**当初的想法.** 用户 2026-11-26 定的是"防御退到红线"：泛化防御可以关，**红线要一直开**。
+但实现上 8 条"不许编造/冒充/反向编造"的守卫也挂在 `guardsEnabled()` 下，而它默认 `off`（D-195）——
+于是默认配置里这些红线从不生效。看起来这是"用户要的红线没接上"，值得改成默认生效：
+`stateClaimPushback`、`reversedPrivacyPushback`、`crossPeriodClaimPushback`、
+`unattributedFactsPushback`、`capabilityGapPushback`、`fabricatedTimestampPushback`、
+`argErrorAsAbsentPushback`、`estimateWithoutSource`。
+
+**试了什么.** 把这 8 处 `if (answered && !retry && guardsEnabled())` 改成 `if (answered && !retry)`，
+其余守卫（`pushbackFor` / `toolFailureNudge` / `impossibleOffer` / `destructiveFollowUp` /
+`timeWindowWithoutLookup` / `emptyTalk` / `asksBackData`）保持受开关控制。
+服务器 1.22.0 上同批次跑 rsi（qwen-flash，温度 0.4，53 用例），两轮。
+
+**结果（负）.**
+
+| 配置 | 第一轮 | 第二轮 |
+|---|---|---|
+| 基线（红线挂开关、默认关） | **92.45%** | — |
+| 红线独立 | **88.68%** | 90.57% |
+
+两轮都更差（-2.8 ~ -3.8pp），且 **`empty-database-degrades` 两轮都新增失败**
+（判据要求答复含「没有/未连接/查不到」，顶回后模型改口，反而把这句丢了）。
+没有任何一条硬骨头因此转绿。
+
+**为什么无效（根因）.** 这些守卫是**答复层的事后顶回**：模型先答，守卫发现不对再让它重答一次。
+它有两个结构性弱点：
+1. **顶回是概率性的**——重答可能还是错，或者换一种错法（`empty-database-degrades` 就是这样丢的）；
+2. **它不改判据能观测到的事实**——EXP-005 反复证明，rsi 的失败大半是"判据用正则匹配措辞"造成的
+   （诚实答复被误判），守卫再准也救不回来。
+
+真正有效的是**事前**的确定性约束与**判据层**的轨迹判据（EXP-008 的 `answerForbidsWhenEmpty`），
+不是事后顶回。
+
+**结论：回退，不留这 8 处改动。** 默认配置维持"守卫关闭"（D-195），
+红线仍然只在 `claimed-query-without-tool`（D-210）与 `fabricated-after-not-found`（D-205）
+这两条独立于开关的硬红线上生效——它们能独立，是因为判据是**结构性的**（零工具调用却自述查过、
+工具明确说未找到却给出具体内容），不依赖"模型重答会不会更好"。
+
+**教训**：**"用户说要红线"不等于"把更多守卫默认打开"**。要区分"事后顶回"（概率性、会误伤）
+与"事前结构约束"（确定性）。这次是前者，实测无效；后者才是路线 B（EXP-008）在做的方向。
+
+## D-229: 库密钥派生只此一处（`nt_common.derive_key_from_salt`），并加静态守卫
+
+**Decision.** 微信库密钥的 PBKDF2 派生收进 `nt_common.derive_key_from_salt(salt, passphrase_hex)`
+一处；`dbkey_scan`、`biz_daily`、`_utils.biz_message_db`、校验路径 `nt_decrypt` /
+`linux_capture` 的 key 部分改为调用（mac 的 2 轮派生是另一件事，留在原处）。
+同时立静态守卫 `test/pbkdf2_single_source_test.py`：AST 扫 `scripts/*.py`，
+「`pbkdf2_hmac(...)` 里写死 256000」只允许 `nt_common.py`，并带正/负对照。
+只读副本缓存的 sweep 由"每进程一次"改成"距上次超过 TTL/4 就重扫"，间隔下限 60 秒。
+
+**Reason.** 审计（`docs/OPTIMIZATION_AUDIT.md` OPT-1）实测同一套参数在 `scripts/` 下重复 4–6 份，
+其中一份是 1.24.4 扫描补全时新加的。微信改轮数/算法时要改 N 处，**漏一处是静默解不开**，
+属于本仓库最贵的那类 bug；只把债写进审计不防回潮，守卫是唯一拦得住的东西。
+OPT-2 那条则是因为 sweep 原来每进程只跑一次，长驻入口（panel / MCP）活几天也不回收副本，
+TTL 与容量上限只在启动那一刻生效。
+
+## D-230: 引用回复（57）的正文不套"标题"的截断上限
+
+**Decision.** `apptype=57` 的 `<title>` 是**回复正文**，不跟着链接/文件标题一起按 60 字截断：
+- Python `nt_decrypt.non_text_display()`：`_clip(title, REPLY_CLIP if apptype == 57 else 60)`；
+- TS `appMsgFormat.formatAppMsg()`：同样按 `info.type === '57' ? REPLY_CLIP : TITLE_CLIP`；
+- `REPLY_CLIP = 4000`，两边**同值**（`test/appmsg-format.test.ts` 钉住），只作"解析走偏时别把
+  整段 XML 当正文"的护栏；
+- `_message_dict()` 的 `parsedContent` 那个 **200 字非文本上限**对 57 不再适用（`carries_body`），
+  否则放宽 60 仍会被第二道墙切掉。
+
+**Reason.** 同一个假设错了两次：`non_text_display` 里把 57 的 title 当"标题"（60 字），
+`_message_dict` 里把 57 的显示形态当"标签"（200 字）。两道上限各自看都合理，叠在 57 上就是
+**正文被切两次**——issue #22 报的就是这个，而它的现象（`parsedContent` 只剩前 200 字、
+`content`/`rawContent` 为空）看不出是哪一道切的和切在哪。
+
+本机真实库量过（402 条 `apptype=57`）：8 条正文超过 60 字、最长 208 字，正好两条上限都踩到。
+同一批数据前后对照：修前 `replyBodyKept=0/8`、修后 `8/8`；**同批 8 条超长链接标题仍然照旧截在
+60 字**（正对照）——说明放宽的边界是"带正文的那一类"，不是"所有非文本"。
+
+**为什么不是"干脆不截断".** 截断在这里的真实作用是"解析走偏时别把 XML 当正文交给下游"
+（`_xml_text` 取错标签就会那样）。这个目的用 4000 字护栏就能达到，不需要牺牲正常消息。
+
+**边界仍在.** 标签类非文本（图片/文件/表情/系统消息）的 60/200 上限**没有动**，
+`test/nt_quote_reply_test.py` 最后两条就是钉这个，防止下次"修截断"顺手把标签也放大。
+
+## D-231: 会话卡片索引按需自建；脚本的结构化错误优先于退出码
+
+**Decision.** 两件事一起改，因为它们是同一个故障的两半：
+
+1. `route_cards.py ask` 在 `~/.weflow-cli/cards/sessions.json` 不存在时**自己建一份**
+   （`build_cards()`，实测 0.9 秒、只读本地库、不出网），不再要求先手动 `build`；
+2. 脚本的硬失败（没有中文查询词 / 没有 TypeSafe key / 建索引失败）改走 `_cli.fail` 的
+   统一信封；`pythonBridge.runPythonJson` 在**退出码非 0 时先读信封**，有 `error` 就用它，
+   没有才退回 `脚本退出码 N`。
+   顺带把 `_open_fts` 的 `SystemExit` 文案里的绝对路径去掉（它会进模型上下文）。
+
+**Reason.** issue #20 的截图只有一句「脚本退出码 1」，两条原因叠在一起：索引没人自动建
+（新装/刚升级必然撞上），而脚本把原因打到 stderr、工具层有一条**正确**的规则"不带异常字样的
+stderr 不当原因"（D-202 那一课：`Connection refused` 被「判断完成 0/38」盖住）。规则不能放宽——
+放宽等于把所有进度条放回错误信息里。该改的是脚本：失败要以结构化信封交出去。
+
+**Alternatives considered.**
+- 放宽 `fail()` 的 stderr 过滤：会把进度条重新混进原因，撤销 2026-11-24 的修复。
+- 在 `init` 里预先建索引：`init` 可能在没有消息库时跑，且索引会过期；按需建顺带解决了过期。
+- 只改文案不改行为：新用户仍要先撞一次失败才知道该跑 `build`。
+
+**边界.** 自动建索引只在 `ask` 且索引缺失时发生；已有索引不重建（`test/route_cards_cards_test.py`
+第二条钉住）。建索引失败不会静默——返回 `CARDS_BUILD_FAILED` 与原因。
+
+## D-232: `kvcomm` 目录按平台解析（Windows `%APPDATA%` / macOS 沙箱容器），且"缺 net_1"不算缺
+
+**Status:** Active
+
+`media_export`（解 V2 `.dat`）与 `export_chat_html`（V2 图片密钥）都要从 `kvcomm`
+文件名里取 UIN 候选，而两边原先各自硬编码了 Windows 的 `%APPDATA%\Tencent\xwechat`。
+2026-12-05 在**真机**（macOS Ventura 13.7.8 + 微信 4.2.1，容器 `com.tencent.xinWeChat`）上实测：
+
+```
+~/Library/Containers/com.tencent.xinWeChat/Data/Documents/
+    app_data/net/kvcomm/       ← 存在（key_*.statistic / config.ini）
+    app_data/ilink/kvcomm/     ← 存在（config.ini / new_strategy_file_kv）
+    app_data/net_1/kvcomm/     ← **不存在**
+    xwechat_files/wxid_xxx_4c8e/  ← 账号目录（4 位十六进制后缀）
+```
+
+**Decision.** 路径发现收敛到 `scripts/_wxpaths.py` 一处，按 `sys.platform` 给根目录，
+再**扫一层子目录找 `kvcomm`**（不靠平台名硬猜，用户在非常规分片 `net_2` 上装也能发现）；
+`net` / `net_1` / `ilink` 只作字面候选，**缺哪个都不算失败**。
+
+**Reason.** 路径错的失败形态很坏：`_kvcomm_dirs()` 只是返回几条不存在的路径，候选数为 0，
+最后报的是"可能客户端换了密钥推导"——排查方向被引到算法上，而真实原因是目录根本没找对
+（issue #21 就是这么被误诊的）。这类"错得很安静"的路径假设必须由测试钉住。
+
+**Alternatives considered.**
+- 只给 macOS 加一段 `if sys.platform == 'darwin'`：两个脚本各写一份，下次改还是两处漏一处。
+- 把 `net_1` 当必需：Windows 才有的分片命名，写死会让 mac/Linux 的候选看起来永远缺一项。
+- 依赖 `APPDATA` 为空时退回 `$HOME/Tencent/xwechat`：这是 Linux 布局，macOS 上恒为空，
+  等于用一个"看起来有兜底"的分支掩盖了真问题。
+
+**边界.** 这里只解决"路径找对"；UIN 仍需用缩略图解码标定（`media_export.calibrate`），
+`export_chat_html` 也仍要求能验证出密钥才使用。`test/wechat_kvcomm_paths_test.py` 钉住：
+两个平台的根目录、缺 `net_1` 不算失败、扫描能发现未知分片、`only_existing`/`first_kvcomm_dir`
+只返回真实存在的目录、以及两个调用方**确实**走同一份解析（否则测试全绿而线上仍是旧路径）。
+
+## D-233: `setup` 在 macOS 上钉 `cryptography<42`，并把 `sqlcipher3` 拆成单独一批安装
+
+**Status:** Active
+
+真机（2026-12-05，Ventura 13.7.8 / x86_64 / 系统 Python 3.9.6）上 `weflow-cli setup` 曾表现为
+"等了十几分钟，然后 venv 里只有 pip 与 setuptools，其余 9 个包一个没装"。
+唯一能看到的线索是 pip 最后那句 `Failed to build installable wheels ... cryptography`——
+因为 **pip 是"全部解析成功才安装"**：一个包装不上，整批回滚。
+
+**Decision.**
+
+1. macOS 上把 `requirements.txt` 里的 `cryptography` 换成 `cryptography<42`。
+   41.x 有 cp39 的 abi3 轮子，直接装；最新版在该平台没有轮子，会去编 Rust（CLT 里没有 Rust）。
+   `resolvePackages()` 把这个替换写进 `substitutions`，`setup --dry-run` 能看见。
+2. 安装分成两批：先装其余依赖，再单独装 `sqlcipher3`。它失败时不再拖垮另外 9 个包，
+   报告里也能精确说是哪一条失败（`pip-install-sqlcipher3` 这一步）。
+3. 建完 venv 后先 `pip install --upgrade pip`（软失败，不致命），再装依赖。
+
+**Reason.** 这三条都不是"优化"，而是把一次**误导性的失败**变成可诊断的失败：
+现象（venv 是空的）与原因（一个包编译失败）之间隔着六个步骤，用户看不出来。
+分包之后，同一台机器上 `setup` 一次成功（`create-venv → upgrade-pip → pip-install(9) →
+pip-install-sqlcipher3 → verify-sqlcipher3 通过 → runtime-prefers-venv`），`check` 里四个依赖全 ✓。
+
+**Alternatives considered.**
+- 让人先 `brew install sqlcipher`：**实测不需要**，`pip install sqlcipher3` 在该平台能装上
+  （0.6.5 自带 `_sqlite3.cpython-39-darwin.so`）。早前写过这条指引，已更正。
+- 把 `cryptography` 钉死到 `==41.0.7`：能装，但会挡住 41.x 的安全更新；用 `<42` 更合适。
+- 只升 pip 不钉版本：实测升级到 pip 26.0.1 后**仍然**去编 Rust 并失败，所以钉版本是必需的。
+
+**边界.** 只影响 `setup` 装的 venv；用户自己 `pip install` 装到系统 Python 里时不受这里约束，
+`sqlcipherInstallHint` / `sqlcipher_install_hint` 会给出手工命令（同样带 `<42`）。
+
+## D-234: `dbkey` 加平台门，且判定抽成纯函数
+
+**Status:** Active
+
+**Decision.** `dbkey` 在 macOS 上直接拒绝并指向 `capture-passphrase`；Linux 保留默认路径
+（走 `/proc`）但拦 `--scan`（依赖 `tasklist`）；`--dry-run` 一律放行。
+判定逻辑放在 `src/utils/dbkeyPlatform.ts`（纯函数），命令里只负责输出。
+
+**Reason.** 原先没有平台门：真机（macOS Ventura）上 `dbkey` 会**挂住不出声**——
+子进程起不来（`tasklist`/`powershell.exe` 都不存在），交互确认在等 stdin，
+而 stdout 被管道化时连提示都不渲染。用户看到的只有"CLI 卡死"。
+把它抽成纯函数是因为这里的平台差异有**三种**（Windows 全可用 / Linux 半可用 / macOS 不可用），
+埋在命令的 action 里没法测。
+
+**Alternatives considered.**
+- 一刀切"非 Windows 全拒"：会误伤 Linux 的 `/proc` 路径（那是支持的）。
+- 在 macOS 上试着降级到 `capture-passphrase`：那需要临时关 SIP，属于用户决策，不能自动做。
+
+**边界.** 只拦"不可用"，不改任何取密钥的实现；`capabilities.platform`（D-235 见下）对外说明同一件事。
+
+## D-235: `capabilities` 增加 `platform` 段，用 available / unavailable / not-calibrated 三态
+
+**Status:** Active
+
+**Decision.** `capabilities --json` 里新增 `platform: { name, requiresManualKey, capabilities[] }`，
+每条是 `{feature, status, detail}`，`status` 只有三种取值：
+
+- `available`：能用
+- `unavailable`：这个平台**没有**这条实现（例如 macOS 上的 `dbkey` 依赖 `tasklist`）
+- `not-calibrated`：实现存在，但参数/密钥还没在真机上标定
+
+**Reason.** 这个命令是**给 AI 看的**功能清单。它以前只回答"本包能做什么"，不回答
+"在这台机器上哪些做不了"，于是 Agent 在 macOS 上照着调 `dbkey` 只会撞墙。
+三种状态必须分开：把"尚未标定"写成 `unavailable` 会让维护者以为功能不存在，
+写成 `available` 又会让 Agent 去调一个必然失败的命令。
+
+**Alternatives considered.**
+- 只在 `check` 里说：`check` 是给人看的，Agent 调的是 `capabilities`。
+- 用布尔 `supported: true/false`：表达不了"有实现但没标定"这第三种情况。
+
+**边界.** `platform` 只是**声明**，不含探测：它按 `process.platform` 给静态结论，
+真实可用性仍以命令自己跑一遍为准。`test/platform-support.test.ts` 钉住三平台的差异，
+包括"Linux 的默认 `dbkey` 不许被误标成不可用"。
+
+## D-236: "macOS 的 V2 图片密钥推导与 Windows 不同"这个结论是错的，已撤销
+
+**Status:** Superseded（撤销错误结论，留档避免重犯）
+
+**Decision.** 撤销 2026-12-05 早些时候写进 `docs/PROJECT_STATE.md` / `docs/MACOS.md` /
+`capabilities.platform` 的"macOS 微信 4.2.1 的 V2 图片密钥推导变了"。同一台真机上
+`media-export --dry-run` 一次就标定出 UIN 与 wxid，实跑解出 6 张图片，
+产物是带 JFIF/EXIF 的 JPEG（`xxd` 头 `ffd8 ffe0`）。
+
+**Reason.** （为什么错）我当时的判断依据是一个**自己写的探针**：它取 `.dat` 前 16 字节，
+先 AES 解密、再异或，然后看是不是图片魔数。正确的顺序是**先按 `xor_size` 异或整块、再 AES**
+（`media_export.decrypt_v2` 一直这么写）。于是"解不出来"其实是探针的算序错，
+我却把它记成了平台的限制——一个**假阴性被当成了阴性结论**。
+
+**这条错误的教训（写进 D 是为了下次不重犯）.**
+- 否定一个能力之前，**先用仓库里已经在用的实现跑一遍**（`media-export --dry-run`），
+  而不是自己另写一个探针；自写探针与主线实现不一致时，先怀疑探针。
+- 判据要落在**产物**上（解出来的文件是不是带 JFIF/EXIF 的 JPEG），而不是脚本的返回码。
+- 结论反转时，**同时改**代码注释、`check` 的提示、`capabilities` 的声明和 README 双语——
+  否则下次有人照着旧文档又写一遍错结论。
+
+**边界.** 这次撤销只针对 V2 图片密钥；`dbkey`（要读进程内存）与"读库要用户自己给密钥"
+这两条与平台相关的限制仍然成立（见 D-234、`docs/MACOS.md`）。
+
+## D-500 macOS 取密钥改用"按 salt 反推异或掩码定位 blob"（2026-12-05）
+
+**背景**：4.1.8+ 之后微信不再把库密钥以明文常驻内存，常驻的是
+`x'<key><salt>'` 与一个 32 字节周期掩码异或后的结果。2026-12-05 在 4.2.1 上实测：
+
+| 方案 | 结果 |
+| --- | --- |
+| 断 `CCKeyDerivationPBKDF`（社区主流） | 登录全程 0 次调用 |
+| 钩 `CCCrypt` / `CCCryptorCreate` | 从不触发（加密内嵌在 wechat.dylib） |
+| 钩 `sqlite3_key`（系统 libsqlite3） | 从不触发 |
+| 扫明文 `x'…'` 字面量 | 12 GB 内存 0 命中 |
+| 扫裸 32 字节 + AES 首页校验 | 全部 region（7 GB）0 命中 |
+
+**决定**：走"查找被掩码保护的 blob"。因为 blob 明文里的 salt 就是库文件第一页前 16 字节
+（本地可读），**掩码的 32 个字节可以完整反推**，再用三条一字节等式预筛 + 整段结构校验。
+判据仍复用首页 HMAC-SHA512，验不过不写配置。
+
+**代价/边界**：需要 `sudo`（`task_for_pid`）；微信带 Hardened Runtime 时还要关 SIP 或
+ad-hoc 重签；只在 4.2.1 + Ventura(x86_64) 验证过。
+
+**影响**：`dbkey` 新增 `--scan-macos`；`chatService.detectVersion` 与 NT 连接条件接受
+`dbKeyMap` 作为凭据（此前只认 `decryptKey`，导致"扫到密钥仍报未配置"）。
+
+## D-501 多账号时禁止静默选账号（2026-12-06）
+
+**背景**：issue #23 要求"先确认最终选中哪个账号，再授予读取权限"。原实现扫完账号直接 `wxids[0]`，
+而目录顺序来自 `readdirSync`，没有语义 —— 多账号机器上属于"可能读错人"，且不会报错。
+
+**决定**：抽 `src/utils/accountSelect.ts::pickAccount(candidates, requested)` 纯函数：单账号照旧；
+多账号且未指定 → `ambiguous`（CLI 列候选、给 `--account` 命令、退出码 1）；指定了但不存在或
+前缀不唯一 → `unknown-account`，同样报错不猜。
+
+**代价**：多账号用户要多敲一个参数。有意的：自动选错账号的代价远大于多敲一次。
+
+## D-502 `dbKeyMap` 写入合并而非覆盖（2026-12-06）
+
+**背景**：每个 `.db` 的密钥由它自己的 16 字节 salt 索引，所以同一个 `dbKeyMap` 天生能装下
+**多个账号**的密钥。但原来的写入是 `set('dbKeyMap', JSON.stringify(newKeys))` —— 整体覆盖：
+给账号 B 扫完密钥后，账号 A 的条目就没了，切回 A 需要重扫。多账号场景下这是纯损失。
+
+**决定**：抽 `src/utils/keyMapMerge.ts::mergeKeyMap(rawOld, next)`：旧条目保留、同一 salt 新值优先、
+旧值不是合法 JSON 时退回只用新值（一条坏 JSON 不能把功能堵死）、新值为空时不动旧值。
+三处写入（`applyScannedKeys`、`dbkey --scan-macos --save`、`dbkey --scan --json --save`）统一走它。

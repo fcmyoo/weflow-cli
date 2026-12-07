@@ -282,6 +282,38 @@ npm view weflow-cli version --registry=https://registry.npmjs.org  # 用官方�
   （3,154 字符、1 条 bullet、未触及上限），建完是 **Latest**。
 
 
+- **1.24.3 的出处核过了（2026-12-03，发布当天）**：issue #9/#13 第二轮修复（扫描路径认自定义
+  微信号/数据目录 + 失败原因不再吞成"未知原因"）。
+  1. 本地 `npm pack` 的 shasum = `39870b9e2e41993e8f925321442265f7fd749c2d`，与**两个源**上
+     `weflow-cli@1.24.3` 的 `dist.shasum` **三者相同**；
+  2. 从官方源装进一个**带自己 package.json 的空目录**，`cli.cjs --version` 答 `1.24.3`，
+     且装出来的 `scripts/dbkey_scan.py` 与仓库那份 **sha256 逐字节相同**；
+  3. 两个源都是 1.24.3：官方源约 **8 分钟**、镜像约 **11 分钟**（`curl -X PUT …/syncs` 受理后，
+     每 60 秒逐点采样）；
+  4. 版本号三处一起改（package.json + 锁文件两处），release-consistency 未红。
+  **tag 打在被发布的那个提交上**：`v1.24.3` → `973d3cc`（功能提交 `a345cf7`、`d2b0ba4`）。
+  GitHub Release 正文由 `## 1.24.3` 段机械切出（965 字符，未触及上限），建完是 **Latest**。
+  发布后体检 9/10：唯一 FAIL 是这台机器没有 Issue/Mail Watch 计划任务（环境缺口，与本版无关）。
+  **发布后补跑取密钥路径（T3-维护者机器，不外推）**：体检走的是已有密钥的读取路径，
+  改过的扫描路径另跑 `dbkey --scan`（不带 --save，只读）：微信 4.2.1.11，命中
+  masked-literal，**25/26 库通过首页 HMAC 校验**，扫 726.3 MB / 25.4 秒。
+  用户那台"自定义微信号目录 + 扫描命中"的完整链路仍待 #13 反馈者升级复核。
+  ⚠️ **空目录冒烟的新坑**：`npm install` 会向上找 package.json——Temp 下的空目录没有 manifest 时
+  装进了 `~\package.json` 那层（用户主目录恰好有一份 sql.js 的旧 manifest）。冒烟目录必须自带
+  一份 `{"name":"wf-smoke","private":true}`；误装用 `npm uninstall --no-save weflow-cli --prefix ~`
+  清掉（实测 removed 485 packages，原依赖无损）。
+- **1.24.4 的出处核过了（2026-12-03，发布当天）**：扫描补全到全部库（口令派生兜底 +
+  去掉 40 库截断 + 未覆盖按名报告）。
+  1. 本地 `npm pack` 的 shasum = `77c862277846044d0724cbd4113d6c776a94c6ab`，与**两个源**上
+     `weflow-cli@1.24.4` 的 `dist.shasum` **三者相同**；
+  2. 从官方源装进一个**自带 package.json 的空目录**，`cli.cjs --version` 答 `1.24.4`，
+     且装出来的 `scripts/dbkey_scan.py` 与仓库那份 **sha256 逐字节相同**；
+  3. 两个源都是 1.24.4：官方源约 **9 分钟**、镜像约 **11 分钟**（每 60 秒逐点采样）；
+  4. 版本号三处一起改，release-consistency 未红。
+  **tag 打在被发布的那个提交上**：`v1.24.4` → `eb870d5`（功能提交 `956883e`）。
+  GitHub Release 正文由 `## 1.24.4` 段机械切出（584 字符，未触及上限），建完是 **Latest**。
+  发布前 T3-维护者机器（微信 4.2.1.11）：扫描 26/26 命中，逐库只读实开读表 26/26 成功。
+
 ## 发布后
 
 - 回到相关 issue 回复「已发布 + 升级方式」

@@ -33,6 +33,7 @@ import hashlib
 import json
 import os
 import sys
+from _cli import emit  # 方向 4：统一信封
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -739,9 +740,9 @@ def _main():
         engine=normalize_engine(args.engine),
         minimax_key=minimax_key, dashscope_key=dashscope_key,
         language_hints=hints, cloud_language=args.cloud_language or MINIMAX_LANGUAGE)
-    print(json.dumps({'success': True, 'voices': len(voices),
+    emit({'success': True, 'voices': len(voices),
                       'transcribed': processed, 'cached': already, 'failed': failed},
-                     ensure_ascii=False))
+                     ensure_ascii=False)
 
 
 if __name__ == '__main__':
